@@ -18,6 +18,7 @@ import win32gui
 from AsahiSingleOrderTemplateMaker_Cmd import (
     PRODUCT_DELETE_PROBABILITY,
     report_processing_error,
+    select_order_quantity_mode,
     select_start_monday,
 )
 
@@ -42,6 +43,7 @@ def run_asahi_single_order_template_maker_cmd(
     pszInputFileFullPath: str,
     pszStartMonday: str,
     pszMappingFileFullPath: str,
+    pszOrderQuantityMode: str,
 ) -> tuple[bool, str]:
     """同じフォルダーのCmdプログラムを実行します。"""
     pszCurrentDirectoryFullPath: str = os.path.dirname(os.path.abspath(__file__))
@@ -62,6 +64,8 @@ def run_asahi_single_order_template_maker_cmd(
             [
                 sys.executable,
                 pszScriptFileFullPath,
+                "--order-quantity-mode",
+                pszOrderQuantityMode,
                 "--start-monday",
                 pszStartMonday,
                 "--mapping-file",
@@ -112,7 +116,7 @@ def draw_instruction_text(iWindowHandle: int) -> None:
     )
     pszInstructionText: str = (
         "Excel、TSV、またはCSVファイルをこのウィンドウにドラッグ＆ドロップしてください。\n"
-        "開始月曜日をカレンダーから選択します。初期選択は来週の月曜日です。\n"
+        "定貫・不定貫を選び、開始月曜日を選択します。初期日付は来週の月曜日です。\n"
         "step0005では商品ごとに"
         + str(PRODUCT_DELETE_PROBABILITY * 100)
         + "%の独立した削除抽選を行います。\n"
@@ -151,6 +155,19 @@ def window_proc(
                 win32api.DragQueryFile(iDropHandle, iFileIndex)
                 for iFileIndex in range(iFileCount)
             ]
+            try:
+                pszOrderQuantityMode = select_order_quantity_mode()
+                if pszOrderQuantityMode is None:
+                    raise ValueError(
+                        "貫区分の選択がキャンセルされたため、処理を中止しました。"
+                    )
+            except Exception as objException:
+                for pszDroppedFilePath in listDroppedFilePaths:
+                    report_processing_error(
+                        pszDroppedFilePath, "貫区分の選択", str(objException)
+                    )
+                show_error_message_box(str(objException), WINDOW_TITLE)
+                return 0
             pszCurrentDirectoryFullPath: str = os.path.dirname(os.path.abspath(__file__))
             pszMappingFileFullPath: str = os.path.join(
                 pszCurrentDirectoryFullPath, MAPPING_FILE_NAME
@@ -208,7 +225,8 @@ def window_proc(
             for pszDroppedFilePath in listDroppedFilePaths:
                 bIsSuccess, pszResultMessage = (
                     run_asahi_single_order_template_maker_cmd(
-                        pszDroppedFilePath, pszStartMonday, pszMappingFileFullPath
+                        pszDroppedFilePath, pszStartMonday, pszMappingFileFullPath,
+                        pszOrderQuantityMode,
                     )
                 )
                 if bIsSuccess:
