@@ -88,6 +88,7 @@ STEP0008_DISTRICT_CENTERS = {
 }
 # 0.25は25%の商品削除確率を意味します。
 PRODUCT_DELETE_PROBABILITY: float = 0.25
+ORDER_QUANTITY_MODES: dict[str, str] = {"fixed": "定貫", "variable": "不定貫"}
 MIN_PRODUCT_COUNT: int = 1
 MAX_PRODUCT_COUNT: int = 10
 
@@ -299,6 +300,45 @@ def parse_start_monday(pszValue: str) -> date:
         raise ValueError("開始日の形式はYYYY-MM-DDではありません。Value = " + pszValue)
     validate_start_monday(objStartMonday)
     return objStartMonday
+
+
+def select_order_quantity_mode() -> str | None:
+    """定貫・不定貫の選択を表示し、キャンセル時はNoneを返します。"""
+    pszSelectedMode: str | None = None
+    objRoot = tk.Tk()
+    objRoot.title("Asahi Order Template Maker - 貫区分の選択")
+    objRoot.resizable(False, False)
+    objMode = tk.StringVar(master=objRoot, value="")
+
+    def confirm_selection() -> None:
+        nonlocal pszSelectedMode
+        pszSelectedMode = objMode.get()
+        objRoot.destroy()
+
+    objButtonFrame = tk.Frame(objRoot, padx=10, pady=10)
+    objConfirmButton = tk.Button(
+        objButtonFrame, text="決定", command=confirm_selection, state=tk.DISABLED,
+    )
+    tk.Label(objRoot, text="貫区分を選択してください。", padx=10, pady=8).pack()
+    for pszMode, pszLabel in ORDER_QUANTITY_MODES.items():
+        tk.Radiobutton(
+            objRoot, text=pszLabel, variable=objMode, value=pszMode,
+            command=lambda: objConfirmButton.configure(state=tk.NORMAL),
+        ).pack(anchor=tk.W, padx=10)
+
+    objButtonFrame.pack()
+    objConfirmButton.pack(side=tk.LEFT, padx=2)
+    tk.Button(objButtonFrame, text="キャンセル", command=objRoot.destroy).pack(
+        side=tk.LEFT, padx=2
+    )
+    objRoot.protocol("WM_DELETE_WINDOW", objRoot.destroy)
+    objRoot.bind("<Escape>", lambda _objEvent: objRoot.destroy())
+    objRoot.lift()
+    objRoot.attributes("-topmost", True)
+    objRoot.update_idletasks()
+    objRoot.attributes("-topmost", False)
+    objRoot.mainloop()
+    return pszSelectedMode
 
 
 def select_start_monday() -> date | None:
@@ -1042,8 +1082,19 @@ def select_step0005_product_rows(
     return listRetainedRows, iKeptProductCount, iRemovedProductCount
 
 
-def generate_store_random_value(objRandom: random.Random) -> int | None:
-    """空欄70%、1が20%、2～5が各2.5%となる値を1つ抽選します。"""
+def generate_store_random_value(
+    objRandom: random.Random, pszOrderQuantityMode: str = "fixed"
+) -> int | float | None:
+    """貫区分に応じて店舗ごとの発注数量を1つ抽選します。"""
+    if pszOrderQuantityMode == "variable":
+        iVariableBucket: int = objRandom.randrange(100)
+        if iVariableBucket < 70:
+            return None
+        iHalfUnits: int = (iVariableBucket - 70) // 3 + 1
+        if iHalfUnits % 2 == 0:
+            return iHalfUnits // 2
+        return iHalfUnits / 2
+
     iRandomBucket: int = objRandom.randint(1, 40)
     if iRandomBucket <= 28:
         return None
@@ -1056,6 +1107,7 @@ def build_step0005_rows(
     listStep0004Rows: list[list[str]],
     pszInputFileFullPath: str,
     objStartMonday: date,
+    pszOrderQuantityMode: str = "fixed",
 ) -> list[list[object]]:
     """処理0004の14列へ、独立抽選した100店舗分の値を追加します。"""
     validate_store_definitions()
@@ -1070,8 +1122,9 @@ def build_step0005_rows(
                 "step0004のデータ行が14列ではありません。列数 = "
                 + str(len(listStep0004Row))
             )
-        listStoreValues: list[int | None] = [
-            generate_store_random_value(objRandom) for _ in STORE_DEFINITIONS
+        listStoreValues: list[int | float | None] = [
+            generate_store_random_value(objRandom, pszOrderQuantityMode)
+            for _ in STORE_DEFINITIONS
         ]
         listStep0005Row: list[object] = listStep0004Row.copy() + listStoreValues
         if len(listStep0005Row) != iExpectedColumnCount:
@@ -1540,9 +1593,13 @@ def save_step0006_excel_template(objOutputPath: Path, listRows: list[list[str]])
         listValues: list[object] = listRow.copy()
         if iRow >= 3 and listValues[0]:
             listValues[0] = datetime.strptime(str(listValues[0]), "%Y/%m/%d").date()
-        for iColumn in range(len(STEP0002_HEADERS), len(listValues)):
-            if iRow >= 3 and str(listValues[iColumn]).isdigit():
-                listValues[iColumn] = int(str(listValues[iColumn]))
+        if iRow >= 3:
+            for iColumn in range(len(STEP0002_HEADERS), len(listValues)):
+                pszQuantity = str(listRow[iColumn])
+                if pszQuantity.isdigit():
+                    listValues[iColumn] = int(pszQuantity)
+                elif re.fullmatch(r"[0-9]+\.5", pszQuantity):
+                    listValues[iColumn] = float(pszQuantity)
         objWorksheet.append(listValues)
         if iRow == 1:
             for iColumn in range(len(STEP0002_HEADERS) + 1, len(listValues) + 1):
@@ -2348,6 +2405,7 @@ def process_product_step0005_files(
     objStep0004TsvPath: Path,
     objStartMonday: date,
     objProgress: ProductProcessingProgress,
+    pszOrderQuantityMode: str = "fixed",
 ) -> tuple[Path, Path]:
     """商品別処理0004の正式な両出力から処理0005を作成して確定します。"""
     listExcelRows = read_step0002_excel_rows(objStep0004ExcelPath, "step0004")
@@ -2363,7 +2421,7 @@ def process_product_step0005_files(
         listExcelRows, pszProductSeedPath, objStartMonday
     )
     listRows = build_step0005_rows(
-        listRetainedRows, pszProductSeedPath, objStartMonday
+        listRetainedRows, pszProductSeedPath, objStartMonday, pszOrderQuantityMode
     )
     objExcelPath = objPlan.output_paths["step0005.xlsx"]
     objTsvPath = objPlan.output_paths["step0005.tsv"]
@@ -2743,6 +2801,7 @@ def process_product_file_pipeline(
     objStep0002TsvPath: Path,
     objStartMonday: date,
     objMappingPath: Path,
+    pszOrderQuantityMode: str = "fixed",
 ) -> tuple[list[ProductFilePlan], list[str], ProductProcessingProgress]:
     """各Stepの正式なXLSX／TSVを次Stepが読み込む商品別処理を制御します。"""
     objProgress = ProductProcessingProgress()
@@ -2804,6 +2863,7 @@ def process_product_file_pipeline(
                 objStep0004TsvPath,
                 objStartMonday,
                 objProgress,
+                pszOrderQuantityMode,
             )
             objProgress.completed_process_name = "処理0005"
 
@@ -2856,6 +2916,7 @@ def process_input_file(
     pszInputFileFullPath: str,
     objStartMonday: date,
     objMappingPath: Path | None = None,
+    pszOrderQuantityMode: str = "fixed",
 ) -> None:
     """入力から処理0001～処理0008のXLSX・TSVを作成します。"""
     validate_start_monday(objStartMonday)
@@ -2898,6 +2959,7 @@ def process_input_file(
         objStep0002TsvPath,
         objStartMonday,
         objMappingPath,
+        pszOrderQuantityMode,
     )
     remove_old_error_file(pszValidatedPath)
     print("旭注文テンプレートファイルを作成しました。")
@@ -2936,15 +2998,16 @@ def process_input_file(
     print("警告ファイル数: " + str(objProductProgress.warning_files))
 
 
-def parse_command_line_arguments() -> tuple[str, str | None, Path]:
-    """入力、開始月曜日、対応表のコマンドライン引数を解析します。"""
+def parse_command_line_arguments() -> tuple[str, str | None, Path, str | None]:
+    """入力、開始月曜日、対応表、貫区分のコマンドライン引数を解析します。"""
     pszStartMonday: str | None = None
+    pszOrderQuantityMode: str | None = None
     objMappingPath: Path = get_default_mapping_file_path()
     listInputPaths: list[str] = []
     iArgument: int = 1
     while iArgument < len(sys.argv):
         pszArgument: str = sys.argv[iArgument]
-        if pszArgument in ("--start-monday", "--mapping-file"):
+        if pszArgument in ("--start-monday", "--mapping-file", "--order-quantity-mode"):
             if iArgument + 1 >= len(sys.argv):
                 raise ValueError(pszArgument + "の値が指定されていません。")
             pszValue: str = sys.argv[iArgument + 1]
@@ -2952,10 +3015,18 @@ def parse_command_line_arguments() -> tuple[str, str | None, Path]:
                 if pszStartMonday is not None:
                     raise ValueError("--start-mondayが重複しています。")
                 pszStartMonday = pszValue
-            else:
+            elif pszArgument == "--mapping-file":
                 if objMappingPath != get_default_mapping_file_path():
                     raise ValueError("--mapping-fileが重複しています。")
                 objMappingPath = Path(pszValue).expanduser().resolve()
+            else:
+                if pszOrderQuantityMode is not None:
+                    raise ValueError("--order-quantity-modeが重複しています。")
+                if pszValue not in ORDER_QUANTITY_MODES:
+                    raise ValueError(
+                        "--order-quantity-modeはfixedまたはvariableを指定してください。"
+                    )
+                pszOrderQuantityMode = pszValue
             iArgument += 2
             continue
         if pszArgument.startswith("--"):
@@ -2964,25 +3035,28 @@ def parse_command_line_arguments() -> tuple[str, str | None, Path]:
         iArgument += 1
     if len(listInputPaths) != 1:
         raise ValueError("入力ファイルパスは1つ指定してください。")
-    return listInputPaths[0], pszStartMonday, objMappingPath
+    return listInputPaths[0], pszStartMonday, objMappingPath, pszOrderQuantityMode
 
 
 def main() -> int:
     """引数を確認して処理し、成功0・失敗1の終了コードを返します。"""
     try:
-        pszInputFileFullPath, pszStartMondayArgument, objMappingPath = (
-            parse_command_line_arguments()
-        )
+        (
+            pszInputFileFullPath, pszStartMondayArgument, objMappingPath,
+            pszOrderQuantityMode,
+        ) = parse_command_line_arguments()
     except ValueError as objException:
         pszScriptFileName: str = os.path.basename(__file__)
         pszErrorMessage: str = (
             "Error: " + str(objException) + "\n"
             + "Usage: python "
             + pszScriptFileName
+            + " [--order-quantity-mode fixed|variable]"
             + " [--mapping-file <mapping_path>] <input_file_path>\n"
             + "With date: python "
             + pszScriptFileName
-            + " --start-monday YYYY-MM-DD [--mapping-file <mapping_path>] <input_file_path>\n"
+            + " --start-monday YYYY-MM-DD [--order-quantity-mode fixed|variable]"
+            + " [--mapping-file <mapping_path>] <input_file_path>\n"
         )
         print(pszErrorMessage, file=sys.stderr, end="")
         pszErrorFileFullPath: str = os.path.splitext(pszScriptFileName)[0] + "_error_argument.txt"
@@ -2995,6 +3069,14 @@ def main() -> int:
             )
         return 1
     try:
+        if pszOrderQuantityMode is None:
+            pszOrderQuantityMode = select_order_quantity_mode()
+            if pszOrderQuantityMode is None:
+                report_processing_error(
+                    pszInputFileFullPath, "貫区分の選択",
+                    "貫区分の選択がキャンセルされたため、処理を中止しました。",
+                )
+                return 1
         try:
             if pszStartMondayArgument is not None:
                 objStartMonday: date = parse_start_monday(pszStartMondayArgument)
@@ -3010,7 +3092,9 @@ def main() -> int:
             raise
         except Exception as objException:
             raise Step0004Error(str(objException)) from objException
-        process_input_file(pszInputFileFullPath, objStartMonday, objMappingPath)
+        process_input_file(
+            pszInputFileFullPath, objStartMonday, objMappingPath, pszOrderQuantityMode
+        )
     except Step0008Error as objException:
         report_processing_error(
             pszInputFileFullPath,
