@@ -82,10 +82,16 @@ STORE_DEFINITIONS: tuple[tuple[str, str], ...] = (
 )
 SUPPORTED_EXTENSIONS: set[str] = {".xlsx", ".tsv", ".csv"}
 AREA_STORE_MAPPING_FILE_NAME: str = "AsahiOrderAreaStoreMapping_対応表.txt"
-STEP0008_DISTRICT_CENTERS = {
-    "広島地区": ("広島センター", "広島センター_岡山・四国転送分"),
+STEP0008_DISTRICT_AREAS = {
+    "広島地区": ("広島", "岡山", "四国／岡山"),
     "九州地区": ("九州センター", "熊本チルドセンター", "北九州チルドセンター"),
 }
+STEP0008_HIROSHIMA_CENTER_AREAS = {
+    "広島センター": "広島",
+    "岡山センター": "岡山",
+    "四国センター": "四国／岡山",
+}
+STEP0008_TRANSFER_CENTER_NAME = "広島センター_岡山・四国転送分"
 # 0.25は25%の商品削除確率を意味します。
 PRODUCT_DELETE_PROBABILITY: float = 0.25
 ORDER_QUANTITY_MODES: dict[str, str] = {"fixed": "定貫", "variable": "不定貫"}
@@ -1438,6 +1444,16 @@ def read_area_store_mapping(
     objMappingPath: Path,
 ) -> list[tuple[str, str, str]]:
     """3列または4列の対応表から配送センター・店舗コード・店舗略称を読み込みます。"""
+    return [
+        (pszCenter, pszCode, pszName)
+        for pszCenter, _, pszCode, pszName in read_area_store_mapping_rows(objMappingPath)
+    ]
+
+
+def read_area_store_mapping_rows(
+    objMappingPath: Path,
+) -> list[tuple[str, str | None, str, str]]:
+    """地区別の振り分けに使用するエリア名も読み込みます。"""
     if not objMappingPath.is_file():
         raise ValueError("対応表が見つかりません。Path = " + str(objMappingPath))
     listRows: list[list[str]] | None = None
@@ -1463,7 +1479,7 @@ def read_area_store_mapping(
     ):
         raise ValueError("対応表のヘッダーが仕様どおりではありません。")
     iExpectedColumns = len(tupleHeaders)
-    listMappings: list[tuple[str, str, str]] = []
+    listMappings: list[tuple[str, str | None, str, str]] = []
     setStoreCodes: set[str] = set()
     for iRow, listRow in enumerate(listNonBlankRows[1:], start=2):
         if len(listRow) != iExpectedColumns:
@@ -1476,7 +1492,8 @@ def read_area_store_mapping(
         if pszCode in setStoreCodes:
             raise ValueError("対応表の店舗コードが重複しています。Code = " + pszCode)
         setStoreCodes.add(pszCode)
-        listMappings.append((pszCenter, pszCode, pszName))
+        pszArea = listRow[1].strip() if iExpectedColumns == 4 else None
+        listMappings.append((pszCenter, pszArea, pszCode, pszName))
     if not listMappings:
         raise ValueError("対応表に店舗定義がありません。")
     return listMappings
@@ -1516,7 +1533,9 @@ def validate_step0005_table(listRows: list[list[str]], pszSource: str) -> None:
         raise ValueError(pszSource + "の店舗コードが重複しています。")
 
 
-def read_step0005_excel_table(objExcelPath: Path) -> list[list[str]]:
+def read_step0005_excel_table(
+    objExcelPath: Path, pszExpectedWeightCategory: str | None = None
+) -> list[list[str]]:
     """処理0005 Excelの2行ヘッダーとデータを読み込みます。"""
     objWorkbook: Workbook = load_workbook(objExcelPath, data_only=True)
     if len(objWorkbook.worksheets) != 1:
@@ -1529,6 +1548,10 @@ def read_step0005_excel_table(objExcelPath: Path) -> list[list[str]]:
         ]
         for iRow in range(1, objWorksheet.max_row + 1)
     ]
+    if pszExpectedWeightCategory is not None:
+        if listRows[0][0] != pszExpectedWeightCategory:
+            raise ValueError("Selector用ExcelのA1が選択した貫区分と一致しません。")
+        listRows[0][0] = ""
     validate_step0005_table(listRows, "step0005 Excel")
     return listRows
 
@@ -1999,12 +2022,15 @@ def build_product_file_plans(
         objPlan.output_paths["step0005_warning.txt"] = objInputPath.with_name(
             objInputPath.stem + "_step0005_" + objPlan.file_identity + "_warning.txt"
         )
-        for pszDistrict in STEP0008_DISTRICT_CENTERS:
+        for pszDistrict in STEP0008_DISTRICT_AREAS:
             pszStem = objInputPath.stem + "_step0008_" + objPlan.file_identity + "_" + pszDistrict
             for pszSuffix in (".xlsx", ".tsv"):
                 objPlan.output_paths["step0008_" + pszDistrict + pszSuffix] = (
                     objInputPath.with_name(pszStem + pszSuffix)
                 )
+            objPlan.output_paths["step0008_" + pszDistrict + "_Selector用.xlsx"] = (
+                objInputPath.with_name(pszStem + "_Selector用.xlsx")
+            )
         for pszCenterName in listCenterNames:
             pszCenterStem: str = objPlan.file_identity + "_" + dictSafeCenterNames[pszCenterName]
             dictCenterPaths: dict[str, Path] = {}
@@ -2704,7 +2730,7 @@ def process_product_step0007_files(
 def build_product_step0008_rows(
     listInputPairs: list[tuple[Path, Path]], pszApexCode: str,
 ) -> list[list[str]]:
-    """同じ商品の週間表を照合し、店舗列をセンター順で横に並べます。"""
+    """同じ商品の週間表を照合し、地区別に抽出する店舗列を集めます。"""
     iCommonColumns = len(STEP0002_HEADERS)
     listMergedRows: list[list[str]] = []
     dictStoreSources: dict[str, Path] = {}
@@ -2745,33 +2771,75 @@ def build_product_step0008_rows(
     return listMergedRows
 
 
+def get_step0008_area(pszCenter: str, pszArea: str | None, pszCode: str) -> str | None:
+    """発注のある店舗を対応表の配送センター名・エリア名で振り分けます。"""
+    if pszCenter in STEP0008_DISTRICT_AREAS["九州地区"]:
+        return pszCenter
+
+    bTransfer = sanitize_delivery_center_filename(pszCenter) == STEP0008_TRANSFER_CENTER_NAME
+    if pszArea is None:
+        pszArea = STEP0008_HIROSHIMA_CENTER_AREAS.get(pszCenter, pszCenter)
+    if pszArea == "四国":
+        pszArea = "四国／岡山"
+    if bTransfer and pszArea not in ("岡山", "四国／岡山"):
+        raise ValueError(
+            "岡山・四国転送分の振り分けには、4列の店舗対応表のエリア名に"
+            f"「岡山」「四国」または「四国／岡山」の指定が必要です。店舗コード = {pszCode}"
+        )
+    if pszArea in STEP0008_DISTRICT_AREAS["広島地区"]:
+        return pszArea
+    if pszCenter in STEP0008_HIROSHIMA_CENTER_AREAS:
+        raise ValueError(
+            f"店舗対応表のエリア名が不正です。店舗コード = {pszCode}、エリア名 = {pszArea!r}"
+        )
+    return None
+
+
 def process_product_step0008_files(
     objPlan: ProductFilePlan, listCreatedCenters: list[str],
     objProgress: ProductProcessingProgress,
+    dictStoreLocations: dict[str, tuple[str, str | None]],
+    pszOrderQuantityMode: str,
 ) -> None:
-    """今回生成したstep0007から地区ごとのXLSX・TSVを作ります。"""
-    dictCreatedPaths = {
-        sanitize_delivery_center_filename(pszCenter): objPlan.center_output_paths[pszCenter]
+    """今回生成したstep0007から地区別出力とSelector用Excelを作ります。"""
+    listInputPairs = [
+        (
+            objPlan.center_output_paths[pszCenter]["step0007.xlsx"],
+            objPlan.center_output_paths[pszCenter]["step0007.tsv"],
+        )
         for pszCenter in listCreatedCenters
-    }
-    listErrors: list[str] = []
-    for pszDistrict, tupleCenters in STEP0008_DISTRICT_CENTERS.items():
+    ]
+    listMergedRows = build_product_step0008_rows(listInputPairs, objPlan.apex_code)
+    iCommonColumns = len(STEP0002_HEADERS)
+    dictAreaColumns: dict[str, list[int]] = {}
+    if listMergedRows:
+        for iColumn, pszCode in enumerate(listMergedRows[0][iCommonColumns:], iCommonColumns):
+            pszCode = pszCode.strip()
+            if pszCode not in dictStoreLocations:
+                raise ValueError(f"店舗対応表に店舗コードがありません。店舗コード = {pszCode}")
+            pszCenter, pszMappedArea = dictStoreLocations[pszCode]
+            pszArea = get_step0008_area(pszCenter, pszMappedArea, pszCode)
+            if pszArea is not None:
+                dictAreaColumns.setdefault(pszArea, []).append(iColumn)
+
+    pszWeightCategory = ORDER_QUANTITY_MODES[pszOrderQuantityMode]
+    for pszDistrict, tupleAreas in STEP0008_DISTRICT_AREAS.items():
         objProgress.center_name = pszDistrict
         objExcelPath = objPlan.output_paths["step0008_" + pszDistrict + ".xlsx"]
         objTsvPath = objPlan.output_paths["step0008_" + pszDistrict + ".tsv"]
-        listInputPairs = [
-            (dictCreatedPaths[pszCenter]["step0007.xlsx"], dictCreatedPaths[pszCenter]["step0007.tsv"])
-            for pszCenter in tupleCenters if pszCenter in dictCreatedPaths
+        objSelectorPath = objPlan.output_paths["step0008_" + pszDistrict + "_Selector用.xlsx"]
+        listStoreColumns = [
+            iColumn for pszArea in tupleAreas for iColumn in dictAreaColumns.get(pszArea, ())
         ]
-        if not listInputPairs:
-            archive_existing_product_files([objExcelPath, objTsvPath], objProgress)
-            objProgress.actual_output_targets -= 2
+        if not listStoreColumns:
+            archive_existing_product_files([objExcelPath, objTsvPath, objSelectorPath], objProgress)
+            objProgress.actual_output_targets -= 3
             continue
-        try:
-            listRows = build_product_step0008_rows(listInputPairs, objPlan.apex_code)
-        except ValueError as objException:
-            listErrors.append(f"{pszDistrict}\n{objException}")
-            continue
+        listRows = [
+            listRow[:iCommonColumns] + [listRow[iColumn] for iColumn in listStoreColumns]
+            for listRow in listMergedRows
+        ]
+        listSelectorRows = [[pszWeightCategory, *listRows[0][1:]], *listRows[1:]]
         dictTemporaryOutputs: dict[Path, Path] = {}
         try:
             objExcelTemp = create_product_temporary_output(
@@ -2780,19 +2848,24 @@ def process_product_step0008_files(
             objTsvTemp = create_product_temporary_output(
                 objTsvPath, dictTemporaryOutputs, objProgress
             )
+            objSelectorTemp = create_product_temporary_output(
+                objSelectorPath, dictTemporaryOutputs, objProgress
+            )
             save_step0006_excel_template(objExcelTemp, listRows)
             save_step0006_tsv_template(objTsvTemp, listRows)
+            save_step0006_excel_template(objSelectorTemp, listSelectorRows)
             listSavedRows = read_step0005_excel_table(objExcelTemp)
             validate_step0005_tables_match(listRows, listSavedRows)
             validate_step0005_tables_match(listSavedRows, read_step0005_tsv_table(objTsvTemp))
-            objProgress.validated_outputs += 2
+            validate_step0005_tables_match(
+                listSavedRows, read_step0005_excel_table(objSelectorTemp, pszWeightCategory)
+            )
+            objProgress.validated_outputs += 3
             commit_product_output_set(dictTemporaryOutputs, objProgress)
         finally:
             for objTemporaryPath in dictTemporaryOutputs.values():
                 objTemporaryPath.unlink(missing_ok=True)
     objProgress.center_name = "なし"
-    if listErrors:
-        raise ValueError("\n\n".join(listErrors))
 
 
 def process_product_file_pipeline(
@@ -2810,7 +2883,16 @@ def process_product_file_pipeline(
         listExcelRows = read_step0002_excel_rows(objStep0002ExcelPath)
         listTsvRows = read_step0002_tsv_rows(objStep0002TsvPath)
         validate_step0002_outputs_match(listExcelRows, listTsvRows)
-        listMappings = read_area_store_mapping(objMappingPath)
+        try:
+            listMappingRows = read_area_store_mapping_rows(objMappingPath)
+        except (OSError, ValueError, csv.Error) as objException:
+            raise ValueError("店舗対応表を読み込めません。" + str(objException)) from objException
+        listMappings = [
+            (pszCenter, pszCode, pszName) for pszCenter, _, pszCode, pszName in listMappingRows
+        ]
+        dictStoreLocations = {
+            pszCode: (pszCenter, pszArea) for pszCenter, pszArea, pszCode, _ in listMappingRows
+        }
         listPlans = build_product_file_plans(
             pszInputFileFullPath, listExcelRows, listMappings
         )
@@ -2886,7 +2968,9 @@ def process_product_file_pipeline(
             objProgress.completed_process_name = "処理0007"
 
             objProgress.process_name = "処理0008"
-            process_product_step0008_files(objPlan, listCreatedCenters, objProgress)
+            process_product_step0008_files(
+                objPlan, listCreatedCenters, objProgress, dictStoreLocations, pszOrderQuantityMode
+            )
             objProgress.completed_process_name = "処理0008"
         if objProgress.temp_backup_directory != "なし":
             objBackupDirectory = Path(objProgress.temp_backup_directory)
@@ -2988,6 +3072,14 @@ def process_input_file(
             for pszKey, objOutputPath in dictPaths.items():
                 if objOutputPath.exists():
                     print(pszKey + " [" + pszCenterName + "]: " + str(objOutputPath))
+    listCreatedDistricts = [
+        pszDistrict for pszDistrict in STEP0008_DISTRICT_AREAS
+        if any(
+            objPlan.output_paths["step0008_" + pszDistrict + ".xlsx"].is_file()
+            for objPlan in listProductPlans
+        )
+    ]
+    print("地区別出力: " + ("、".join(listCreatedDistricts) or "なし"))
     for pszWarning in listProductWarnings:
         print(pszWarning)
     print("Products: " + str(len(listProductPlans)))

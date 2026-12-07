@@ -123,7 +123,7 @@ def draw_instruction_text(iWindowHandle: int) -> None:
         "プログラムと同じフォルダーの配送センター・店舗対応表（3列または4列）を使用します。\n"
         "同じフォルダーにstep0001～step0008のXLSX・TSVを作成します。\n"
         "step0007では配送センターごとに発注のない商品を除外します。\n"
-        "step0008では、作成されたstep0007を広島地区・九州地区ごとにまとめます。\n"
+        "step0008では、対応表で広島地区・九州地区に分け、Selector用Excelも作成します。\n"
         "既存の出力ファイルは自動的に上書きします。\n"
         "キャンセルまたはエラー時は <元ファイル名>_error.txt を出力します。"
     )
@@ -221,6 +221,7 @@ def window_proc(
             pszStartMonday: str = objStartMonday.isoformat()
             listFailedFileNames: list[str] = []
             listSuccessMessages: list[str] = []
+            listDistrictResults: list[str] = []
             iSuccessCount: int = 0
             for pszDroppedFilePath in listDroppedFilePaths:
                 bIsSuccess, pszResultMessage = (
@@ -231,14 +232,24 @@ def window_proc(
                 )
                 if bIsSuccess:
                     iSuccessCount += 1
-                    listWarnings: list[str] = [
-                        pszLine for pszLine in pszResultMessage.splitlines()
-                        if pszLine.startswith("警告:")
-                    ]
-                    if listWarnings:
-                        listSuccessMessages.extend(listWarnings)
+                    for pszLine in pszResultMessage.splitlines():
+                        if pszLine.startswith("警告:"):
+                            listSuccessMessages.append(pszLine)
+                        elif pszLine.startswith("地区別出力: "):
+                            listDistrictResults.append(
+                                os.path.basename(pszDroppedFilePath) + " — " + pszLine
+                            )
                 else:
-                    listFailedFileNames.append(os.path.basename(pszDroppedFilePath))
+                    pszFileName = os.path.basename(pszDroppedFilePath)
+                    listFailedFileNames.append(pszFileName)
+                    if (
+                        "発生した処理: 旭注文テンプレート処理0008" in pszResultMessage
+                        or "エラー内容: 店舗対応表を読み込めません。" in pszResultMessage
+                    ):
+                        for pszLine in pszResultMessage.splitlines():
+                            if pszLine.startswith("エラー内容: "):
+                                listDistrictResults.append(pszFileName + " — " + pszLine)
+                                break
             pszMessage: str = (
                 "完了: "
                 + str(iFileCount)
@@ -248,6 +259,8 @@ def window_proc(
                 + str(len(listFailedFileNames))
                 + "件失敗"
             )
+            if listDistrictResults:
+                pszMessage += "\n\n" + "\n".join(listDistrictResults)
             if listFailedFileNames:
                 pszMessage += "\n失敗: " + ", ".join(listFailedFileNames)
                 show_error_message_box(pszMessage, WINDOW_TITLE)
