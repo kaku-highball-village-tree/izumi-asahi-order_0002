@@ -10,6 +10,7 @@
 import os
 import subprocess
 import sys
+from pathlib import Path
 
 import win32api
 import win32con
@@ -165,20 +166,6 @@ def window_proc(
                 win32api.DragQueryFile(iDropHandle, iFileIndex)
                 for iFileIndex in range(iFileCount)
             ]
-            try:
-                tupleOrderOptions = select_order_options()
-                if tupleOrderOptions is None:
-                    raise ValueError(
-                        "貫区分の選択がキャンセルされたため、処理を中止しました。"
-                    )
-                pszOrderQuantityMode, pszOrderFrequency, dictMinimums = tupleOrderOptions
-            except Exception as objException:
-                for pszDroppedFilePath in listDroppedFilePaths:
-                    report_processing_error(
-                        pszDroppedFilePath, "貫区分の選択", str(objException)
-                    )
-                show_error_message_box(str(objException), WINDOW_TITLE)
-                return 0
             pszCurrentDirectoryFullPath: str = os.path.dirname(os.path.abspath(__file__))
             pszMappingFileFullPath: str = os.path.join(
                 pszCurrentDirectoryFullPath, MAPPING_FILE_NAME
@@ -197,6 +184,20 @@ def window_proc(
                         pszMappingError,
                     )
                 show_error_message_box(pszMappingError, WINDOW_TITLE)
+                return 0
+            try:
+                tupleOrderOptions = select_order_options(objMappingPath=Path(pszMappingFileFullPath))
+                if tupleOrderOptions is None:
+                    raise ValueError(
+                        "貫区分の選択がキャンセルされたため、処理を中止しました。"
+                    )
+                pszOrderQuantityMode, pszOrderFrequency, dictMinimums = tupleOrderOptions
+            except Exception as objException:
+                for pszDroppedFilePath in listDroppedFilePaths:
+                    report_processing_error(
+                        pszDroppedFilePath, "貫区分の選択", str(objException)
+                    )
+                show_error_message_box(str(objException), WINDOW_TITLE)
                 return 0
             try:
                 objStartMonday = select_start_monday()
