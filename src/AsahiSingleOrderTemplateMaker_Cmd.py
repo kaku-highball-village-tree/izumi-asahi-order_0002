@@ -95,6 +95,13 @@ MINIMUM_ORDER_AREA_NAMES = {
     "広島": "広島", "岡山": "岡山", "四国": "四国／岡山",
     "九州": "九州センター", "熊本": "熊本チルドセンター", "北九州": "北九州チルドセンター",
 }
+MINIMUM_ORDER_PRESETS = {
+    "少なめ": (50, 70, 80),
+    "普通": (65, 80, 90),
+    "やや多め": (75, 90, 95),
+    "多め": (85, 95, 98),
+}
+DEFAULT_MINIMUM_ORDER_PRESET = "やや多め"
 StoreMappingRows = list[tuple[str, str | None, str, str]]
 MinimumOrderTargets = list[tuple[list[int], int]]
 STEP0008_HIROSHIMA_CENTER_AREAS = {
@@ -334,29 +341,74 @@ def parse_minimum_order_store_count(pszLabel: str, pszValue: str) -> int:
     return int(pszValue)
 
 
+def get_minimum_order_preset_value(iLimit: int, pszPreset: str) -> int:
+    """対象店舗数に目安の割合を掛け、端数を切り上げます。"""
+    iSmall, iMedium, iLarge = MINIMUM_ORDER_PRESETS[pszPreset]
+    if iLimit <= 9:
+        iPercent = iSmall
+    elif iLimit <= 29:
+        iPercent = iMedium
+    else:
+        iPercent = iLarge
+    return (iLimit * iPercent + 99) // 100
+
+
 def select_order_options(
     pszInitialFrequency: str = DEFAULT_ORDER_FREQUENCY,
     dictInitialMinimums: dict[str, int] | None = None,
+    *,
+    objMappingPath: Path | None = None,
 ) -> tuple[str, str, dict[str, int]] | None:
     """貫区分、発注の入りやすさ、最低発注店舗数を選択します。"""
+    if objMappingPath is None:
+        objMappingPath = get_default_mapping_file_path()
+    dictColumns = get_minimum_order_store_columns(
+        read_product_store_mapping(objMappingPath),
+        set(MINIMUM_ORDER_AREA_NAMES) | set(STEP0008_DISTRICT_AREAS),
+    )
+    dictLimits = {pszLabel: len(listColumns) for pszLabel, listColumns in dictColumns.items()}
+    for pszLabel, iValue in (dictInitialMinimums or {}).items():
+        if iValue > 0 and not dictLimits[pszLabel]:
+            raise ValueError(f"{pszLabel}は最大0店舗です。")
     tupleSelection: tuple[str, str, dict[str, int]] | None = None
     objRoot = tk.Tk()
     objRoot.title("Asahi Order Template Maker - 発注設定")
     objRoot.resizable(False, False)
     objMode = tk.StringVar(master=objRoot, value="")
     objFrequency = tk.StringVar(master=objRoot, value=pszInitialFrequency)
-    dictMinimumEntries: dict[str, tk.Entry] = {}
+    objMinimumPreset = tk.StringVar(master=objRoot, value=DEFAULT_MINIMUM_ORDER_PRESET)
+    dictMinimumFields: dict[str, tuple[tk.StringVar, tk.Entry]] = {}
+
+    def apply_minimum_preset() -> None:
+        for pszLabel, (objValue, _) in dictMinimumFields.items():
+            iValue = get_minimum_order_preset_value(dictLimits[pszLabel], objMinimumPreset.get())
+            objValue.set(str(iValue) if iValue else "")
+
+    def adjust_minimum(pszLabel: str, iChange: int) -> None:
+        objValue, _ = dictMinimumFields[pszLabel]
+        try:
+            iCurrent = parse_minimum_order_store_count(pszLabel, objValue.get().strip() or "0")
+        except ValueError:
+            return
+        iValue = min(dictLimits[pszLabel], max(0, iCurrent + iChange))
+        objValue.set(str(iValue) if iValue else "")
 
     def confirm_selection() -> None:
         nonlocal tupleSelection
-        try:
-            dictMinimums = {
-                pszLabel: parse_minimum_order_store_count(pszLabel, objEntry.get())
-                for pszLabel, objEntry in dictMinimumEntries.items() if objEntry.get().strip()
-            }
-        except ValueError as objException:
-            messagebox.showerror("最低発注店舗数", str(objException), parent=objRoot)
-            return
+        dictMinimums: dict[str, int] = {}
+        for pszLabel, (objValue, objEntry) in dictMinimumFields.items():
+            if not objValue.get().strip():
+                continue
+            try:
+                iValue = parse_minimum_order_store_count(pszLabel, objValue.get())
+                iLimit = dictLimits[pszLabel]
+                if iValue > iLimit:
+                    raise ValueError(f"{pszLabel}は最大{iLimit}店舗です。")
+            except ValueError as objException:
+                messagebox.showerror("最低発注店舗数", str(objException), parent=objRoot)
+                objEntry.focus_set()
+                return
+            dictMinimums[pszLabel] = iValue
         tupleSelection = (objMode.get(), objFrequency.get(), dictMinimums)
         objRoot.destroy()
 
@@ -380,19 +432,40 @@ def select_order_options(
 
     objMinimumFrame = tk.LabelFrame(objRoot, text="最低発注店舗数（空欄は指定なし）", padx=8, pady=6)
     objMinimumFrame.pack(padx=10, pady=6, fill=tk.X)
+    objPresetFrame = tk.LabelFrame(objMinimumFrame, text="最低発注店舗数の目安")
+    objPresetFrame.grid(row=0, column=0, columnspan=2, sticky=tk.EW, pady=(0, 8))
+    for pszPreset in MINIMUM_ORDER_PRESETS:
+        tk.Radiobutton(
+            objPresetFrame, text=pszPreset, variable=objMinimumPreset, value=pszPreset,
+            command=apply_minimum_preset,
+        ).pack(side=tk.LEFT)
+
     for iSection, (pszSection, tupleLabels) in enumerate((
         ("地区全体", tuple(STEP0008_DISTRICT_AREAS)),
         ("地区内の各枠", tuple(MINIMUM_ORDER_AREA_NAMES)),
     )):
-        iColumn = iSection * 2
-        tk.Label(objMinimumFrame, text=pszSection).grid(row=0, column=iColumn, columnspan=2)
+        objSectionFrame = tk.Frame(objMinimumFrame, padx=5)
+        objSectionFrame.grid(row=1, column=iSection, sticky=tk.NW)
+        tk.Label(objSectionFrame, text=pszSection).grid(row=0, column=0, columnspan=5)
         for iRow, pszLabel in enumerate(tupleLabels, start=1):
-            tk.Label(objMinimumFrame, text=pszLabel).grid(row=iRow, column=iColumn, sticky=tk.W)
-            objEntry = tk.Entry(objMinimumFrame, width=5)
-            objEntry.grid(row=iRow, column=iColumn + 1, padx=(4, 10), pady=1)
-            if dictInitialMinimums is not None and pszLabel in dictInitialMinimums:
-                objEntry.insert(0, str(dictInitialMinimums[pszLabel]))
-            dictMinimumEntries[pszLabel] = objEntry
+            iLimit = dictLimits[pszLabel]
+            pszState = tk.NORMAL if iLimit else tk.DISABLED
+            objValue = tk.StringVar(master=objRoot)
+            tk.Label(objSectionFrame, text=pszLabel).grid(row=iRow, column=0, sticky=tk.W)
+            objEntry = tk.Entry(objSectionFrame, width=4, textvariable=objValue, state=pszState)
+            objEntry.grid(row=iRow, column=1, padx=(4, 2), pady=1)
+            for iColumn, (pszArrow, iChange) in enumerate((("▲", 1), ("▼", -1)), start=2):
+                tk.Button(
+                    objSectionFrame, text=pszArrow, padx=1, pady=0, state=pszState,
+                    command=lambda label=pszLabel, change=iChange: adjust_minimum(label, change),
+                ).grid(row=iRow, column=iColumn)
+            tk.Label(objSectionFrame, text=f"上限{iLimit}店舗").grid(row=iRow, column=4, padx=(4, 0))
+            dictMinimumFields[pszLabel] = (objValue, objEntry)
+
+    apply_minimum_preset()
+    for pszLabel, iValue in (dictInitialMinimums or {}).items():
+        if dictLimits[pszLabel]:
+            dictMinimumFields[pszLabel][0].set(str(iValue) if iValue else "")
 
     objButtonFrame.pack()
     objConfirmButton.pack(side=tk.LEFT, padx=2)
@@ -2910,10 +2983,10 @@ def get_step0008_area(pszCenter: str, pszArea: str | None, pszCode: str) -> str 
     return None
 
 
-def prepare_minimum_order_targets(
-    dictMinimums: dict[str, int], listMappingRows: StoreMappingRows,
-) -> MinimumOrderTargets:
-    """対応表と固定店舗一覧を照合し、補充先の列と最低数を処理順に返します。"""
+def get_minimum_order_store_columns(
+    listMappingRows: StoreMappingRows, setLabels: set[str],
+) -> dict[str, list[int]]:
+    """対応表と固定店舗一覧を照合し、地区・枠ごとの対象店舗列を返します。"""
     dictAreaColumns: dict[str, list[int]] = {}
     dictStoreLocations = {
         pszCode: (pszCenter, pszArea) for pszCenter, pszArea, pszCode, _ in listMappingRows
@@ -2921,10 +2994,9 @@ def prepare_minimum_order_targets(
     dictGroups = {pszLabel: (pszArea,) for pszLabel, pszArea in MINIMUM_ORDER_AREA_NAMES.items()}
     dictGroups.update(STEP0008_DISTRICT_AREAS)
     listGroups = [
-        (pszLabel, dictMinimums[pszLabel], tupleAreas)
-        for pszLabel, tupleAreas in dictGroups.items() if dictMinimums.get(pszLabel, 0) > 0
+        (pszLabel, tupleAreas) for pszLabel, tupleAreas in dictGroups.items() if pszLabel in setLabels
     ]
-    setTargetAreas = {pszArea for _, _, tupleAreas in listGroups for pszArea in tupleAreas}
+    setTargetAreas = {pszArea for _, tupleAreas in listGroups for pszArea in tupleAreas}
     bNeedsHiroshima = not setTargetAreas.isdisjoint(STEP0008_DISTRICT_AREAS["広島地区"])
     for iColumn, (pszCode, _) in enumerate(STORE_DEFINITIONS, start=len(STEP0002_HEADERS)):
         if pszCode not in dictStoreLocations:
@@ -2937,11 +3009,22 @@ def prepare_minimum_order_targets(
         if pszArea in setTargetAreas:
             dictAreaColumns.setdefault(pszArea, []).append(iColumn)
 
+    return {
+        pszLabel: [iColumn for pszArea in tupleAreas for iColumn in dictAreaColumns.get(pszArea, [])]
+        for pszLabel, tupleAreas in listGroups
+    }
+
+
+def prepare_minimum_order_targets(
+    dictMinimums: dict[str, int], listMappingRows: StoreMappingRows,
+) -> MinimumOrderTargets:
+    """補充先の列と最低数を処理順に返します。"""
+    dictColumns = get_minimum_order_store_columns(
+        listMappingRows, {pszLabel for pszLabel, iMinimum in dictMinimums.items() if iMinimum > 0},
+    )
     listTargets: MinimumOrderTargets = []
-    for pszLabel, iMinimum, tupleAreas in listGroups:
-        listColumns = [
-            iColumn for pszArea in tupleAreas for iColumn in dictAreaColumns.get(pszArea, [])
-        ]
+    for pszLabel, listColumns in dictColumns.items():
+        iMinimum = dictMinimums[pszLabel]
         if iMinimum > len(listColumns):
             raise ValueError(
                 f"{pszLabel}の最低発注店舗数は{iMinimum}店舗ですが、対象店舗数は{len(listColumns)}店舗です。"
@@ -3374,7 +3457,9 @@ def main() -> int:
         return 1
     try:
         if pszOrderQuantityMode is None:
-            tupleOrderOptions = select_order_options(pszOrderFrequency, dictMinimums)
+            tupleOrderOptions = select_order_options(
+                pszOrderFrequency, dictMinimums, objMappingPath=objMappingPath,
+            )
             if tupleOrderOptions is None:
                 report_processing_error(
                     pszInputFileFullPath, "貫区分の選択",
