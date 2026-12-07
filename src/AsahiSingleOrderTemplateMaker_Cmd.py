@@ -22,6 +22,7 @@ from pathlib import Path
 from tkinter import messagebox
 
 from openpyxl import Workbook, load_workbook
+from openpyxl.utils import get_column_letter
 from openpyxl.worksheet.worksheet import Worksheet
 from tkcalendar import Calendar
 
@@ -42,6 +43,10 @@ STEP0002_HEADERS: tuple[str, ...] = (
     "値入",
     "売価",
     "単位",
+)
+P_PRODUCT_CODE_INDEX = STEP0002_HEADERS.index("Ｐ品番")
+SELECTOR_HEADERS = (
+    STEP0002_HEADERS[:P_PRODUCT_CODE_INDEX] + STEP0002_HEADERS[P_PRODUCT_CODE_INDEX + 1:]
 )
 WEEKDAYS: tuple[str, ...] = ("月", "火", "水", "木", "金", "土", "日")
 STORE_DEFINITIONS: tuple[tuple[str, str], ...] = (
@@ -1508,24 +1513,28 @@ def normalize_step0005_cell(objValue: object, iColumn: int) -> str:
     return normalize_text(objValue)
 
 
-def validate_step0005_table(listRows: list[list[str]], pszSource: str) -> None:
+def validate_step0005_table(
+    listRows: list[list[str]], pszSource: str, tupleHeaders: tuple[str, ...] = STEP0002_HEADERS
+) -> None:
     """処理0005の2行ヘッダー、店舗コード、列数を検証します。"""
     if len(listRows) < 2:
         raise ValueError(pszSource + "に2行ヘッダーがありません。")
     iColumnCount: int = len(listRows[0])
-    if iColumnCount < len(STEP0002_HEADERS):
-        raise ValueError(pszSource + "の列数が14列未満です。")
+    iHeaderColumns = len(tupleHeaders)
+    pszHeaderRange = "A～" + get_column_letter(iHeaderColumns) + "列"
+    if iColumnCount < iHeaderColumns:
+        raise ValueError(f"{pszSource}の列数が{iHeaderColumns}列未満です。")
     for iRow, listRow in enumerate(listRows, start=1):
         if len(listRow) != iColumnCount:
             raise ValueError(
                 f"{pszSource}の{iRow}行目の列数が一致しません。"
             )
-    if any(pszValue.strip() for pszValue in listRows[0][: len(STEP0002_HEADERS)]):
-        raise ValueError(pszSource + "の1行目A～N列が空欄ではありません。")
-    if tuple(pszValue.strip() for pszValue in listRows[1][: len(STEP0002_HEADERS)]) != STEP0002_HEADERS:
-        raise ValueError(pszSource + "の2行目A～N列が仕様どおりではありません。")
+    if any(pszValue.strip() for pszValue in listRows[0][:iHeaderColumns]):
+        raise ValueError(f"{pszSource}の1行目{pszHeaderRange}が空欄ではありません。")
+    if tuple(pszValue.strip() for pszValue in listRows[1][:iHeaderColumns]) != tupleHeaders:
+        raise ValueError(f"{pszSource}の2行目{pszHeaderRange}が仕様どおりではありません。")
     listStoreCodes: list[str] = [
-        pszValue.strip() for pszValue in listRows[0][len(STEP0002_HEADERS):]
+        pszValue.strip() for pszValue in listRows[0][iHeaderColumns:]
     ]
     if any(not pszCode for pszCode in listStoreCodes):
         raise ValueError(pszSource + "の店舗コードに空欄があります。")
@@ -1552,7 +1561,9 @@ def read_step0005_excel_table(
         if listRows[0][0] != pszExpectedWeightCategory:
             raise ValueError("Selector用ExcelのA1が選択した貫区分と一致しません。")
         listRows[0][0] = ""
-    validate_step0005_table(listRows, "step0005 Excel")
+        validate_step0005_table(listRows, "Selector用Excel", SELECTOR_HEADERS)
+    else:
+        validate_step0005_table(listRows, "step0005 Excel")
     return listRows
 
 
@@ -1608,7 +1619,9 @@ def sanitize_delivery_center_filename(pszCenterName: str) -> str:
     return pszSafeName
 
 
-def save_step0006_excel_template(objOutputPath: Path, listRows: list[list[str]]) -> None:
+def save_step0006_excel_template(
+    objOutputPath: Path, listRows: list[list[str]], *, bSelectorFormat: bool = False
+) -> None:
     """抽出した2行ヘッダー形式の処理0006 Excelを保存します。"""
     objWorkbook: Workbook = Workbook()
     objWorksheet: Worksheet = objWorkbook.active
@@ -1631,6 +1644,8 @@ def save_step0006_excel_template(objOutputPath: Path, listRows: list[list[str]])
             objWorksheet.cell(row=iRow, column=1).number_format = "yyyy/mm/dd"
             objWorksheet.cell(row=iRow, column=5).number_format = "@"
             objWorksheet.cell(row=iRow, column=6).number_format = "@"
+    if bSelectorFormat:
+        objWorksheet.delete_cols(P_PRODUCT_CODE_INDEX + 1)
     objWorkbook.save(objOutputPath)
 
 
@@ -2853,12 +2868,17 @@ def process_product_step0008_files(
             )
             save_step0006_excel_template(objExcelTemp, listRows)
             save_step0006_tsv_template(objTsvTemp, listRows)
-            save_step0006_excel_template(objSelectorTemp, listSelectorRows)
+            save_step0006_excel_template(objSelectorTemp, listSelectorRows, bSelectorFormat=True)
             listSavedRows = read_step0005_excel_table(objExcelTemp)
             validate_step0005_tables_match(listRows, listSavedRows)
             validate_step0005_tables_match(listSavedRows, read_step0005_tsv_table(objTsvTemp))
+            listExpectedSelectorRows = [
+                listRow[:P_PRODUCT_CODE_INDEX] + listRow[P_PRODUCT_CODE_INDEX + 1:]
+                for listRow in listSavedRows
+            ]
             validate_step0005_tables_match(
-                listSavedRows, read_step0005_excel_table(objSelectorTemp, pszWeightCategory)
+                listExpectedSelectorRows,
+                read_step0005_excel_table(objSelectorTemp, pszWeightCategory),
             )
             objProgress.validated_outputs += 3
             commit_product_output_set(dictTemporaryOutputs, objProgress)
