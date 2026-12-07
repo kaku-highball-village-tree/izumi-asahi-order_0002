@@ -45,6 +45,7 @@ def run_asahi_single_order_template_maker_cmd(
     pszMappingFileFullPath: str,
     pszOrderQuantityMode: str,
     pszOrderFrequency: str,
+    dictMinimums: dict[str, int] | None = None,
 ) -> tuple[bool, str]:
     """同じフォルダーのCmdプログラムを実行します。"""
     pszCurrentDirectoryFullPath: str = os.path.dirname(os.path.abspath(__file__))
@@ -61,6 +62,11 @@ def run_asahi_single_order_template_maker_cmd(
             + pszScriptFileFullPath,
         )
     try:
+        listMinimumArguments = [
+            pszArgument
+            for pszLabel, iMinimum in (dictMinimums or {}).items()
+            for pszArgument in ("--minimum-order-stores", f"{pszLabel}={iMinimum}")
+        ]
         objCompletedProcess: subprocess.CompletedProcess[str] = subprocess.run(
             [
                 sys.executable,
@@ -69,6 +75,7 @@ def run_asahi_single_order_template_maker_cmd(
                 pszOrderQuantityMode,
                 "--order-frequency",
                 pszOrderFrequency,
+                *listMinimumArguments,
                 "--start-monday",
                 pszStartMonday,
                 "--mapping-file",
@@ -164,7 +171,7 @@ def window_proc(
                     raise ValueError(
                         "貫区分の選択がキャンセルされたため、処理を中止しました。"
                     )
-                pszOrderQuantityMode, pszOrderFrequency = tupleOrderOptions
+                pszOrderQuantityMode, pszOrderFrequency, dictMinimums = tupleOrderOptions
             except Exception as objException:
                 for pszDroppedFilePath in listDroppedFilePaths:
                     report_processing_error(
@@ -233,6 +240,7 @@ def window_proc(
                         pszDroppedFilePath, pszStartMonday, pszMappingFileFullPath,
                         pszOrderQuantityMode,
                         pszOrderFrequency,
+                        dictMinimums,
                     )
                 )
                 if bIsSuccess:
@@ -250,6 +258,7 @@ def window_proc(
                     if (
                         "発生した処理: 旭注文テンプレート処理0008" in pszResultMessage
                         or "エラー内容: 店舗対応表を読み込めません。" in pszResultMessage
+                        or "エラー内容: 最低発注店舗数を設定できません。" in pszResultMessage
                     ):
                         for pszLine in pszResultMessage.splitlines():
                             if pszLine.startswith("エラー内容: "):

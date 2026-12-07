@@ -91,6 +91,12 @@ STEP0008_DISTRICT_AREAS = {
     "広島地区": ("広島", "岡山", "四国／岡山"),
     "九州地区": ("九州センター", "熊本チルドセンター", "北九州チルドセンター"),
 }
+MINIMUM_ORDER_AREA_NAMES = {
+    "広島": "広島", "岡山": "岡山", "四国": "四国／岡山",
+    "九州": "九州センター", "熊本": "熊本チルドセンター", "北九州": "北九州チルドセンター",
+}
+StoreMappingRows = list[tuple[str, str | None, str, str]]
+MinimumOrderTargets = list[tuple[list[int], int]]
 STEP0008_HIROSHIMA_CENTER_AREAS = {
     "広島センター": "広島",
     "岡山センター": "岡山",
@@ -319,20 +325,39 @@ def parse_start_monday(pszValue: str) -> date:
     return objStartMonday
 
 
+def parse_minimum_order_store_count(pszLabel: str, pszValue: str) -> int:
+    """地区・枠と最低店舗数の入力を検証します。"""
+    if pszLabel not in STEP0008_DISTRICT_AREAS and pszLabel not in MINIMUM_ORDER_AREA_NAMES:
+        raise ValueError(f"最低発注店舗数の対象が不正です。対象 = {pszLabel}")
+    if not re.fullmatch(r"[0-9０-９]+", pszValue.strip()):
+        raise ValueError(f"{pszLabel}の最低発注店舗数は0以上の整数で入力してください。")
+    return int(pszValue)
+
+
 def select_order_options(
     pszInitialFrequency: str = DEFAULT_ORDER_FREQUENCY,
-) -> tuple[str, str] | None:
-    """貫区分と発注の入りやすさを選択し、キャンセル時はNoneを返します。"""
-    tupleSelection: tuple[str, str] | None = None
+    dictInitialMinimums: dict[str, int] | None = None,
+) -> tuple[str, str, dict[str, int]] | None:
+    """貫区分、発注の入りやすさ、最低発注店舗数を選択します。"""
+    tupleSelection: tuple[str, str, dict[str, int]] | None = None
     objRoot = tk.Tk()
     objRoot.title("Asahi Order Template Maker - 発注設定")
     objRoot.resizable(False, False)
     objMode = tk.StringVar(master=objRoot, value="")
     objFrequency = tk.StringVar(master=objRoot, value=pszInitialFrequency)
+    dictMinimumEntries: dict[str, tk.Entry] = {}
 
     def confirm_selection() -> None:
         nonlocal tupleSelection
-        tupleSelection = (objMode.get(), objFrequency.get())
+        try:
+            dictMinimums = {
+                pszLabel: parse_minimum_order_store_count(pszLabel, objEntry.get())
+                for pszLabel, objEntry in dictMinimumEntries.items() if objEntry.get().strip()
+            }
+        except ValueError as objException:
+            messagebox.showerror("最低発注店舗数", str(objException), parent=objRoot)
+            return
+        tupleSelection = (objMode.get(), objFrequency.get(), dictMinimums)
         objRoot.destroy()
 
     objButtonFrame = tk.Frame(objRoot, padx=10, pady=10)
@@ -352,6 +377,22 @@ def select_order_options(
             objRoot, text=f"{pszLabel}（発注あり{iOrderPercent}%）",
             variable=objFrequency, value=pszFrequency,
         ).pack(anchor=tk.W, padx=10)
+
+    objMinimumFrame = tk.LabelFrame(objRoot, text="最低発注店舗数（空欄は指定なし）", padx=8, pady=6)
+    objMinimumFrame.pack(padx=10, pady=6, fill=tk.X)
+    for iSection, (pszSection, tupleLabels) in enumerate((
+        ("地区全体", tuple(STEP0008_DISTRICT_AREAS)),
+        ("地区内の各枠", tuple(MINIMUM_ORDER_AREA_NAMES)),
+    )):
+        iColumn = iSection * 2
+        tk.Label(objMinimumFrame, text=pszSection).grid(row=0, column=iColumn, columnspan=2)
+        for iRow, pszLabel in enumerate(tupleLabels, start=1):
+            tk.Label(objMinimumFrame, text=pszLabel).grid(row=iRow, column=iColumn, sticky=tk.W)
+            objEntry = tk.Entry(objMinimumFrame, width=5)
+            objEntry.grid(row=iRow, column=iColumn + 1, padx=(4, 10), pady=1)
+            if dictInitialMinimums is not None and pszLabel in dictInitialMinimums:
+                objEntry.insert(0, str(dictInitialMinimums[pszLabel]))
+            dictMinimumEntries[pszLabel] = objEntry
 
     objButtonFrame.pack()
     objConfirmButton.pack(side=tk.LEFT, padx=2)
@@ -1133,12 +1174,36 @@ def generate_store_random_value(
             return None
         iQuantityBucket = iRandomBucket - 29
 
+    return get_order_quantity(iQuantityBucket, bVariable)
+
+
+def get_order_quantity(iQuantityBucket: int, bVariable: bool) -> int | float:
+    """発注ありの抽選枠を貫区分に応じた数量に変換します。"""
     if not bVariable:
         return 1 if iQuantityBucket < 8 else iQuantityBucket - 6
     iHalfUnits = iQuantityBucket + 1
     if iHalfUnits % 2 == 0:
         return iHalfUnits // 2
     return iHalfUnits / 2
+
+
+def fill_minimum_order_stores(
+    listRows: list[list[object]],
+    listMinimumTargets: MinimumOrderTargets,
+    objRandom: random.Random,
+    pszOrderQuantityMode: str,
+) -> None:
+    """各枠、地区全体の順で、発注のない店舗に1日分の数量を追加します。"""
+    bVariable = pszOrderQuantityMode == "variable"
+    for listColumns, iMinimum in listMinimumTargets:
+        listEmptyColumns = [
+            iColumn for iColumn in listColumns if all(listRow[iColumn] is None for listRow in listRows)
+        ]
+        iShortage = iMinimum - (len(listColumns) - len(listEmptyColumns))
+        if iShortage > 0:
+            for iColumn in objRandom.sample(listEmptyColumns, iShortage):
+                listRow = objRandom.choice(listRows)
+                listRow[iColumn] = get_order_quantity(objRandom.randrange(10 if bVariable else 12), bVariable)
 
 
 def build_step0005_rows(
@@ -2476,6 +2541,7 @@ def process_product_step0005_files(
     objProgress: ProductProcessingProgress,
     pszOrderQuantityMode: str = "fixed",
     pszOrderFrequency: str = DEFAULT_ORDER_FREQUENCY,
+    listMinimumTargets: MinimumOrderTargets | None = None,
 ) -> tuple[Path, Path]:
     """商品別処理0004の正式な両出力から処理0005を作成して確定します。"""
     listExcelRows = read_step0002_excel_rows(objStep0004ExcelPath, "step0004")
@@ -2494,6 +2560,10 @@ def process_product_step0005_files(
         listRetainedRows, pszProductSeedPath, objStartMonday,
         pszOrderQuantityMode, pszOrderFrequency,
     )
+    if listRows and listMinimumTargets:
+        iSeed = build_step0005_random_seed(pszProductSeedPath, objStartMonday)
+        objMinimumRandom = random.Random(f"{iSeed}|minimum-order-stores")
+        fill_minimum_order_stores(listRows, listMinimumTargets, objMinimumRandom, pszOrderQuantityMode)
     objExcelPath = objPlan.output_paths["step0005.xlsx"]
     objTsvPath = objPlan.output_paths["step0005.tsv"]
     objWarningPath = objPlan.output_paths["step0005_warning.txt"]
@@ -2840,6 +2910,46 @@ def get_step0008_area(pszCenter: str, pszArea: str | None, pszCode: str) -> str 
     return None
 
 
+def prepare_minimum_order_targets(
+    dictMinimums: dict[str, int], listMappingRows: StoreMappingRows,
+) -> MinimumOrderTargets:
+    """対応表と固定店舗一覧を照合し、補充先の列と最低数を処理順に返します。"""
+    dictAreaColumns: dict[str, list[int]] = {}
+    dictStoreLocations = {
+        pszCode: (pszCenter, pszArea) for pszCenter, pszArea, pszCode, _ in listMappingRows
+    }
+    dictGroups = {pszLabel: (pszArea,) for pszLabel, pszArea in MINIMUM_ORDER_AREA_NAMES.items()}
+    dictGroups.update(STEP0008_DISTRICT_AREAS)
+    listGroups = [
+        (pszLabel, dictMinimums[pszLabel], tupleAreas)
+        for pszLabel, tupleAreas in dictGroups.items() if dictMinimums.get(pszLabel, 0) > 0
+    ]
+    setTargetAreas = {pszArea for _, _, tupleAreas in listGroups for pszArea in tupleAreas}
+    bNeedsHiroshima = not setTargetAreas.isdisjoint(STEP0008_DISTRICT_AREAS["広島地区"])
+    for iColumn, (pszCode, _) in enumerate(STORE_DEFINITIONS, start=len(STEP0002_HEADERS)):
+        if pszCode not in dictStoreLocations:
+            continue
+        pszCenter, pszMappedArea = dictStoreLocations[pszCode]
+        # 九州だけを対象にする場合は、広島地区の転送先を判定する必要がありません。
+        if not bNeedsHiroshima and pszCenter not in STEP0008_DISTRICT_AREAS["九州地区"]:
+            continue
+        pszArea = get_step0008_area(pszCenter, pszMappedArea, pszCode)
+        if pszArea in setTargetAreas:
+            dictAreaColumns.setdefault(pszArea, []).append(iColumn)
+
+    listTargets: MinimumOrderTargets = []
+    for pszLabel, iMinimum, tupleAreas in listGroups:
+        listColumns = [
+            iColumn for pszArea in tupleAreas for iColumn in dictAreaColumns.get(pszArea, [])
+        ]
+        if iMinimum > len(listColumns):
+            raise ValueError(
+                f"{pszLabel}の最低発注店舗数は{iMinimum}店舗ですが、対象店舗数は{len(listColumns)}店舗です。"
+            )
+        listTargets.append((listColumns, iMinimum))
+    return listTargets
+
+
 def process_product_step0008_files(
     objPlan: ProductFilePlan, listCreatedCenters: list[str],
     objProgress: ProductProcessingProgress,
@@ -2918,6 +3028,14 @@ def process_product_step0008_files(
     objProgress.center_name = "なし"
 
 
+def read_product_store_mapping(objMappingPath: Path) -> StoreMappingRows:
+    """商品別処理で使う店舗対応表を読み込みます。"""
+    try:
+        return read_area_store_mapping_rows(objMappingPath)
+    except (OSError, ValueError, csv.Error) as objException:
+        raise ValueError("店舗対応表を読み込めません。" + str(objException)) from objException
+
+
 def process_product_file_pipeline(
     pszInputFileFullPath: str,
     objStep0002ExcelPath: Path,
@@ -2926,6 +3044,9 @@ def process_product_file_pipeline(
     objMappingPath: Path,
     pszOrderQuantityMode: str = "fixed",
     pszOrderFrequency: str = DEFAULT_ORDER_FREQUENCY,
+    *,
+    listMappingRows: StoreMappingRows | None = None,
+    listMinimumTargets: MinimumOrderTargets | None = None,
 ) -> tuple[list[ProductFilePlan], list[str], ProductProcessingProgress]:
     """各Stepの正式なXLSX／TSVを次Stepが読み込む商品別処理を制御します。"""
     objProgress = ProductProcessingProgress()
@@ -2934,10 +3055,8 @@ def process_product_file_pipeline(
         listExcelRows = read_step0002_excel_rows(objStep0002ExcelPath)
         listTsvRows = read_step0002_tsv_rows(objStep0002TsvPath)
         validate_step0002_outputs_match(listExcelRows, listTsvRows)
-        try:
-            listMappingRows = read_area_store_mapping_rows(objMappingPath)
-        except (OSError, ValueError, csv.Error) as objException:
-            raise ValueError("店舗対応表を読み込めません。" + str(objException)) from objException
+        if listMappingRows is None:
+            listMappingRows = read_product_store_mapping(objMappingPath)
         listMappings = [
             (pszCenter, pszCode, pszName) for pszCenter, _, pszCode, pszName in listMappingRows
         ]
@@ -2998,6 +3117,7 @@ def process_product_file_pipeline(
                 objProgress,
                 pszOrderQuantityMode,
                 pszOrderFrequency,
+                listMinimumTargets,
             )
             objProgress.completed_process_name = "処理0005"
 
@@ -3054,6 +3174,7 @@ def process_input_file(
     objMappingPath: Path | None = None,
     pszOrderQuantityMode: str = "fixed",
     pszOrderFrequency: str = DEFAULT_ORDER_FREQUENCY,
+    dictMinimums: dict[str, int] | None = None,
 ) -> None:
     """入力から処理0001～処理0008のXLSX・TSVを作成します。"""
     validate_start_monday(objStartMonday)
@@ -3066,6 +3187,14 @@ def process_input_file(
     else:
         listProductRows = read_delimited_rows(pszValidatedPath)
     validate_product_count(listProductRows)
+    listMappingRows: StoreMappingRows | None = None
+    listMinimumTargets: MinimumOrderTargets | None = None
+    if dictMinimums and any(dictMinimums.values()):
+        listMappingRows = read_product_store_mapping(objMappingPath)
+        try:
+            listMinimumTargets = prepare_minimum_order_targets(dictMinimums, listMappingRows)
+        except ValueError as objException:
+            raise ValueError("最低発注店舗数を設定できません。" + str(objException)) from objException
     objExcelOutputPath, objTsvOutputPath = get_output_file_paths(pszValidatedPath)
     objTemporaryExcelPath: Path = create_temporary_path(objExcelOutputPath, ".xlsx")
     objTemporaryTsvPath: Path = create_temporary_path(objTsvOutputPath, ".tsv")
@@ -3098,6 +3227,8 @@ def process_input_file(
         objMappingPath,
         pszOrderQuantityMode,
         pszOrderFrequency,
+        listMappingRows=listMappingRows,
+        listMinimumTargets=listMinimumTargets,
     )
     remove_old_error_file(pszValidatedPath)
     print("旭注文テンプレートファイルを作成しました。")
@@ -3144,11 +3275,12 @@ def process_input_file(
     print("警告ファイル数: " + str(objProductProgress.warning_files))
 
 
-def parse_command_line_arguments() -> tuple[str, str | None, Path, str | None, str]:
-    """入力、開始月曜日、対応表、貫区分、発注の入りやすさを解析します。"""
+def parse_command_line_arguments() -> tuple[str, str | None, Path, str | None, str, dict[str, int]]:
+    """入力、開始月曜日、対応表、発注設定を解析します。"""
     pszStartMonday: str | None = None
     pszOrderQuantityMode: str | None = None
     pszOrderFrequency: str | None = None
+    dictMinimums: dict[str, int] = {}
     objMappingPath: Path = get_default_mapping_file_path()
     listInputPaths: list[str] = []
     iArgument: int = 1
@@ -3156,6 +3288,7 @@ def parse_command_line_arguments() -> tuple[str, str | None, Path, str | None, s
         pszArgument: str = sys.argv[iArgument]
         if pszArgument in (
             "--start-monday", "--mapping-file", "--order-quantity-mode", "--order-frequency",
+            "--minimum-order-stores",
         ):
             if iArgument + 1 >= len(sys.argv):
                 raise ValueError(pszArgument + "の値が指定されていません。")
@@ -3176,7 +3309,7 @@ def parse_command_line_arguments() -> tuple[str, str | None, Path, str | None, s
                         "--order-quantity-modeはfixedまたはvariableを指定してください。"
                     )
                 pszOrderQuantityMode = pszValue
-            else:
+            elif pszArgument == "--order-frequency":
                 if pszOrderFrequency is not None:
                     raise ValueError("--order-frequencyが重複しています。")
                 if pszValue not in ORDER_FREQUENCIES:
@@ -3184,6 +3317,13 @@ def parse_command_line_arguments() -> tuple[str, str | None, Path, str | None, s
                         "--order-frequencyはstandard、slightly-more、moreのいずれかを指定してください。"
                     )
                 pszOrderFrequency = pszValue
+            else:
+                pszLabel, pszSeparator, pszMinimum = pszValue.partition("=")
+                if not pszSeparator:
+                    raise ValueError("--minimum-order-storesは「地区または枠=店舗数」で指定してください。")
+                if pszLabel in dictMinimums:
+                    raise ValueError(f"最低発注店舗数の対象が重複しています。対象 = {pszLabel}")
+                dictMinimums[pszLabel] = parse_minimum_order_store_count(pszLabel, pszMinimum)
             iArgument += 2
             continue
         if pszArgument.startswith("--"):
@@ -3194,7 +3334,7 @@ def parse_command_line_arguments() -> tuple[str, str | None, Path, str | None, s
         raise ValueError("入力ファイルパスは1つ指定してください。")
     return (
         listInputPaths[0], pszStartMonday, objMappingPath, pszOrderQuantityMode,
-        pszOrderFrequency or DEFAULT_ORDER_FREQUENCY,
+        pszOrderFrequency or DEFAULT_ORDER_FREQUENCY, dictMinimums,
     )
 
 
@@ -3203,7 +3343,7 @@ def main() -> int:
     try:
         (
             pszInputFileFullPath, pszStartMondayArgument, objMappingPath,
-            pszOrderQuantityMode, pszOrderFrequency,
+            pszOrderQuantityMode, pszOrderFrequency, dictMinimums,
         ) = parse_command_line_arguments()
     except ValueError as objException:
         pszScriptFileName: str = os.path.basename(__file__)
@@ -3213,11 +3353,13 @@ def main() -> int:
             + pszScriptFileName
             + " [--order-quantity-mode fixed|variable]"
             + " [--order-frequency standard|slightly-more|more]"
+            + " [--minimum-order-stores 地区または枠=店舗数]..."
             + " [--mapping-file <mapping_path>] <input_file_path>\n"
             + "With date: python "
             + pszScriptFileName
             + " --start-monday YYYY-MM-DD [--order-quantity-mode fixed|variable]"
             + " [--order-frequency standard|slightly-more|more]"
+            + " [--minimum-order-stores 地区または枠=店舗数]..."
             + " [--mapping-file <mapping_path>] <input_file_path>\n"
         )
         print(pszErrorMessage, file=sys.stderr, end="")
@@ -3232,14 +3374,14 @@ def main() -> int:
         return 1
     try:
         if pszOrderQuantityMode is None:
-            tupleOrderOptions = select_order_options(pszOrderFrequency)
+            tupleOrderOptions = select_order_options(pszOrderFrequency, dictMinimums)
             if tupleOrderOptions is None:
                 report_processing_error(
                     pszInputFileFullPath, "貫区分の選択",
                     "貫区分の選択がキャンセルされたため、処理を中止しました。",
                 )
                 return 1
-            pszOrderQuantityMode, pszOrderFrequency = tupleOrderOptions
+            pszOrderQuantityMode, pszOrderFrequency, dictMinimums = tupleOrderOptions
         try:
             if pszStartMondayArgument is not None:
                 objStartMonday: date = parse_start_monday(pszStartMondayArgument)
@@ -3257,7 +3399,7 @@ def main() -> int:
             raise Step0004Error(str(objException)) from objException
         process_input_file(
             pszInputFileFullPath, objStartMonday, objMappingPath,
-            pszOrderQuantityMode, pszOrderFrequency,
+            pszOrderQuantityMode, pszOrderFrequency, dictMinimums,
         )
     except Step0008Error as objException:
         report_processing_error(
