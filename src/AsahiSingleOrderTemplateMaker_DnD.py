@@ -18,7 +18,7 @@ import win32gui
 from AsahiSingleOrderTemplateMaker_Cmd import (
     PRODUCT_DELETE_PROBABILITY,
     report_processing_error,
-    select_order_quantity_mode,
+    select_order_options,
     select_start_monday,
 )
 
@@ -44,6 +44,7 @@ def run_asahi_single_order_template_maker_cmd(
     pszStartMonday: str,
     pszMappingFileFullPath: str,
     pszOrderQuantityMode: str,
+    pszOrderFrequency: str,
 ) -> tuple[bool, str]:
     """同じフォルダーのCmdプログラムを実行します。"""
     pszCurrentDirectoryFullPath: str = os.path.dirname(os.path.abspath(__file__))
@@ -66,6 +67,8 @@ def run_asahi_single_order_template_maker_cmd(
                 pszScriptFileFullPath,
                 "--order-quantity-mode",
                 pszOrderQuantityMode,
+                "--order-frequency",
+                pszOrderFrequency,
                 "--start-monday",
                 pszStartMonday,
                 "--mapping-file",
@@ -116,7 +119,7 @@ def draw_instruction_text(iWindowHandle: int) -> None:
     )
     pszInstructionText: str = (
         "Excel、TSV、またはCSVファイルをこのウィンドウにドラッグ＆ドロップしてください。\n"
-        "定貫・不定貫を選び、開始月曜日を選択します。初期日付は来週の月曜日です。\n"
+        "貫区分・発注の入りやすさを選び、開始月曜日を選択します。初期日付は来週の月曜日です。\n"
         "step0005では商品ごとに"
         + str(PRODUCT_DELETE_PROBABILITY * 100)
         + "%の独立した削除抽選を行います。\n"
@@ -156,11 +159,12 @@ def window_proc(
                 for iFileIndex in range(iFileCount)
             ]
             try:
-                pszOrderQuantityMode = select_order_quantity_mode()
-                if pszOrderQuantityMode is None:
+                tupleOrderOptions = select_order_options()
+                if tupleOrderOptions is None:
                     raise ValueError(
                         "貫区分の選択がキャンセルされたため、処理を中止しました。"
                     )
+                pszOrderQuantityMode, pszOrderFrequency = tupleOrderOptions
             except Exception as objException:
                 for pszDroppedFilePath in listDroppedFilePaths:
                     report_processing_error(
@@ -228,6 +232,7 @@ def window_proc(
                     run_asahi_single_order_template_maker_cmd(
                         pszDroppedFilePath, pszStartMonday, pszMappingFileFullPath,
                         pszOrderQuantityMode,
+                        pszOrderFrequency,
                     )
                 )
                 if bIsSuccess:
