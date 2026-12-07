@@ -87,6 +87,7 @@ STORE_DEFINITIONS: tuple[tuple[str, str], ...] = (
 )
 SUPPORTED_EXTENSIONS: set[str] = {".xlsx", ".tsv", ".csv"}
 AREA_STORE_MAPPING_FILE_NAME: str = "AsahiOrderAreaStoreMapping_対応表.txt"
+STEP0008_DELIVERY_DATE_COLUMN_WIDTH = 15
 STEP0008_DISTRICT_AREAS = {
     "広島地区": ("広島", "岡山", "四国／岡山"),
     "九州地区": ("九州センター", "熊本チルドセンター", "北九州チルドセンター"),
@@ -1786,7 +1787,11 @@ def sanitize_delivery_center_filename(pszCenterName: str) -> str:
 
 
 def save_step0006_excel_template(
-    objOutputPath: Path, listRows: list[list[str]], *, bSelectorFormat: bool = False
+    objOutputPath: Path,
+    listRows: list[list[str]],
+    *,
+    bSelectorFormat: bool = False,
+    iDeliveryDateColumnWidth: int | None = None,
 ) -> None:
     """抽出した2行ヘッダー形式の処理0006 Excelを保存します。"""
     objWorkbook: Workbook = Workbook()
@@ -1812,6 +1817,8 @@ def save_step0006_excel_template(
             objWorksheet.cell(row=iRow, column=6).number_format = "@"
     if bSelectorFormat:
         objWorksheet.delete_cols(P_PRODUCT_CODE_INDEX + 1)
+    if iDeliveryDateColumnWidth is not None:
+        objWorksheet.column_dimensions["A"].width = iDeliveryDateColumnWidth
     objWorkbook.save(objOutputPath)
 
 
@@ -3089,9 +3096,14 @@ def process_product_step0008_files(
             objSelectorTemp = create_product_temporary_output(
                 objSelectorPath, dictTemporaryOutputs, objProgress
             )
-            save_step0006_excel_template(objExcelTemp, listRows)
+            save_step0006_excel_template(
+                objExcelTemp, listRows, iDeliveryDateColumnWidth=STEP0008_DELIVERY_DATE_COLUMN_WIDTH,
+            )
             save_step0006_tsv_template(objTsvTemp, listRows)
-            save_step0006_excel_template(objSelectorTemp, listSelectorRows, bSelectorFormat=True)
+            save_step0006_excel_template(
+                objSelectorTemp, listSelectorRows, bSelectorFormat=True,
+                iDeliveryDateColumnWidth=STEP0008_DELIVERY_DATE_COLUMN_WIDTH,
+            )
             listSavedRows = read_step0005_excel_table(objExcelTemp)
             validate_step0005_tables_match(listRows, listSavedRows)
             validate_step0005_tables_match(listSavedRows, read_step0005_tsv_table(objTsvTemp))
