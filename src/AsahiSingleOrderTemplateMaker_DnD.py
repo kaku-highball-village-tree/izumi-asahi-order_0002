@@ -7,6 +7,7 @@
 #
 ###############################################################
 
+import json
 import os
 import subprocess
 import sys
@@ -18,7 +19,11 @@ import win32gui
 
 from AsahiSingleOrderTemplateMaker_Cmd import (
     PRODUCT_DELETE_PROBABILITY,
+    SELECTOR_SAMPLE_DIRECTORY_PREFIX,
+    SELECTOR_SAMPLE_LIST_PREFIX,
+    open_selector_sample_directory,
     report_processing_error,
+    save_selector_samples,
     select_order_options,
     select_start_monday,
 )
@@ -72,6 +77,7 @@ def run_asahi_single_order_template_maker_cmd(
             [
                 sys.executable,
                 pszScriptFileFullPath,
+                "--report-selector-samples",
                 "--order-quantity-mode",
                 pszOrderQuantityMode,
                 "--order-frequency",
@@ -234,6 +240,7 @@ def window_proc(
             listFailedFileNames: list[str] = []
             listSuccessMessages: list[str] = []
             listDistrictResults: list[str] = []
+            objSampleDirectory: Path | None = None
             iSuccessCount: int = 0
             for pszDroppedFilePath in listDroppedFilePaths:
                 bIsSuccess, pszResultMessage = (
@@ -253,6 +260,17 @@ def window_proc(
                             listDistrictResults.append(
                                 os.path.basename(pszDroppedFilePath) + " — " + pszLine
                             )
+                        elif pszLine.startswith(SELECTOR_SAMPLE_LIST_PREFIX):
+                            try:
+                                listSamples = json.loads(pszLine.removeprefix(SELECTOR_SAMPLE_LIST_PREFIX))
+                                objSampleDirectory = save_selector_samples(listSamples, objSampleDirectory)
+                            except (OSError, ValueError) as objException:
+                                pszFileName = os.path.basename(pszDroppedFilePath)
+                                iSuccessCount -= 1
+                                listFailedFileNames.append(pszFileName)
+                                listDistrictResults.append(
+                                    f"{pszFileName} — Selector用Excelをまとめて保存できません。{objException}"
+                                )
                 else:
                     pszFileName = os.path.basename(pszDroppedFilePath)
                     listFailedFileNames.append(pszFileName)
@@ -276,6 +294,12 @@ def window_proc(
             )
             if listDistrictResults:
                 pszMessage += "\n\n" + "\n".join(listDistrictResults)
+            if objSampleDirectory is not None:
+                pszMessage += "\n\n" + SELECTOR_SAMPLE_DIRECTORY_PREFIX + str(objSampleDirectory)
+                try:
+                    open_selector_sample_directory(objSampleDirectory)
+                except OSError as objException:
+                    pszMessage += "\n保存先をエクスプローラーで開けません。" + str(objException)
             if listFailedFileNames:
                 pszMessage += "\n失敗: " + ", ".join(listFailedFileNames)
                 show_error_message_box(pszMessage, WINDOW_TITLE)

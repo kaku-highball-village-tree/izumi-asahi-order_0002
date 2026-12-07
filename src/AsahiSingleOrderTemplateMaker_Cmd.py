@@ -9,6 +9,7 @@
 
 import csv
 import hashlib
+import json
 import math
 import os
 import random
@@ -87,6 +88,9 @@ STORE_DEFINITIONS: tuple[tuple[str, str], ...] = (
 )
 SUPPORTED_EXTENSIONS: set[str] = {".xlsx", ".tsv", ".csv"}
 AREA_STORE_MAPPING_FILE_NAME: str = "AsahiOrderAreaStoreMapping_対応表.txt"
+SELECTOR_SAMPLE_PREFIX = "products_order_sample"
+SELECTOR_SAMPLE_LIST_PREFIX = "Selector用Excelのコピー一覧: "
+SELECTOR_SAMPLE_DIRECTORY_PREFIX = "Selector用Excelの保存先: "
 STEP0008_DELIVERY_DATE_COLUMN_WIDTH = 15
 STEP0008_DISTRICT_AREAS = {
     "広島地区": ("広島", "岡山", "四国／岡山"),
@@ -2275,6 +2279,57 @@ def get_unique_path(objDesiredPath: Path) -> Path:
         iSequence += 1
 
 
+def create_selector_sample_directory() -> Path:
+    """スクリプトと同じフォルダーに、今回のまとめ先を作成します。"""
+    pszTimestamp = datetime.now().strftime("%Y_%m_%d_%H_%M_%S")
+    objDesiredPath = Path(__file__).resolve().parent / f"{pszTimestamp}_{SELECTOR_SAMPLE_PREFIX}"
+    objDirectory = objDesiredPath
+    iSequence = 2
+    while True:
+        try:
+            objDirectory.mkdir()
+            return objDirectory
+        except FileExistsError:
+            objDirectory = objDesiredPath.with_name(f"{objDesiredPath.name}_{iSequence}")
+            iSequence += 1
+
+
+def save_selector_samples(
+    listSamples: list[tuple[str, str]], objDirectory: Path | None = None,
+) -> Path | None:
+    """作成済みのSelector用Excelを、元ファイルを残してまとめ先へ保存します。"""
+    if not listSamples:
+        return objDirectory
+    bNewDirectory = objDirectory is None
+    if objDirectory is None:
+        objDirectory = create_selector_sample_directory()
+
+    listSavedPaths: list[Path] = []
+    try:
+        for pszSource, pszFileName in listSamples:
+            objDestination = get_unique_path(objDirectory / pszFileName)
+            objTemporary = create_temporary_path(objDirectory / "selector_sample.xlsx", ".xlsx")
+            try:
+                shutil.copyfile(pszSource, objTemporary)
+                os.replace(objTemporary, objDestination)
+                listSavedPaths.append(objDestination)
+            finally:
+                objTemporary.unlink(missing_ok=True)
+    except OSError:
+        for objSavedPath in listSavedPaths:
+            objSavedPath.unlink(missing_ok=True)
+        if bNewDirectory:
+            objDirectory.rmdir()
+        raise
+    return objDirectory
+
+
+def open_selector_sample_directory(objDirectory: Path) -> None:
+    """Windowsでは、まとめ先をエクスプローラーで開きます。"""
+    if os.name == "nt":
+        os.startfile(str(objDirectory), "explore")
+
+
 def archive_stale_step0003_files(
     pszInputFileFullPath: str,
     listPlans: list[ProductFilePlan],
@@ -3270,8 +3325,8 @@ def process_input_file(
     pszOrderQuantityMode: str = "fixed",
     pszOrderFrequency: str = DEFAULT_ORDER_FREQUENCY,
     dictMinimums: dict[str, int] | None = None,
-) -> None:
-    """入力から処理0001～処理0008のXLSX・TSVを作成します。"""
+) -> list[tuple[str, str]]:
+    """処理0001～0008を行い、Selector用Excelのコピー元と保存名を返します。"""
     validate_start_monday(objStartMonday)
     if objMappingPath is None:
         objMappingPath = get_default_mapping_file_path()
@@ -3340,6 +3395,7 @@ def process_input_file(
         + "%"
     )
     print("Mapping: " + str(objMappingPath))
+    listSamples: list[tuple[str, str]] = []
     for objPlan in listProductPlans:
         for pszKey, objOutputPath in objPlan.output_paths.items():
             if (
@@ -3348,6 +3404,13 @@ def process_input_file(
             ):
                 continue
             print(pszKey + ": " + str(objOutputPath))
+        for pszDistrict in STEP0008_DISTRICT_AREAS:
+            objSelectorPath = objPlan.output_paths[f"step0008_{pszDistrict}_Selector用.xlsx"]
+            if objSelectorPath.is_file():
+                listSamples.append((
+                    str(objSelectorPath),
+                    f"{SELECTOR_SAMPLE_PREFIX}_{objPlan.file_identity}_{pszDistrict}_Selector用.xlsx",
+                ))
         for pszCenterName, dictPaths in objPlan.center_output_paths.items():
             for pszKey, objOutputPath in dictPaths.items():
                 if objOutputPath.exists():
@@ -3368,19 +3431,25 @@ def process_input_file(
     print("確定済み出力数: " + str(objProductProgress.committed_outputs))
     print("正常スキップ配送センター数: " + str(objProductProgress.skipped_centers))
     print("警告ファイル数: " + str(objProductProgress.warning_files))
+    return listSamples
 
 
-def parse_command_line_arguments() -> tuple[str, str | None, Path, str | None, str, dict[str, int]]:
+def parse_command_line_arguments() -> tuple[str, str | None, Path, str | None, str, dict[str, int], bool]:
     """入力、開始月曜日、対応表、発注設定を解析します。"""
     pszStartMonday: str | None = None
     pszOrderQuantityMode: str | None = None
     pszOrderFrequency: str | None = None
     dictMinimums: dict[str, int] = {}
+    bReportSelectorSamples = False
     objMappingPath: Path = get_default_mapping_file_path()
     listInputPaths: list[str] = []
     iArgument: int = 1
     while iArgument < len(sys.argv):
         pszArgument: str = sys.argv[iArgument]
+        if pszArgument == "--report-selector-samples":
+            bReportSelectorSamples = True
+            iArgument += 1
+            continue
         if pszArgument in (
             "--start-monday", "--mapping-file", "--order-quantity-mode", "--order-frequency",
             "--minimum-order-stores",
@@ -3429,7 +3498,7 @@ def parse_command_line_arguments() -> tuple[str, str | None, Path, str | None, s
         raise ValueError("入力ファイルパスは1つ指定してください。")
     return (
         listInputPaths[0], pszStartMonday, objMappingPath, pszOrderQuantityMode,
-        pszOrderFrequency or DEFAULT_ORDER_FREQUENCY, dictMinimums,
+        pszOrderFrequency or DEFAULT_ORDER_FREQUENCY, dictMinimums, bReportSelectorSamples,
     )
 
 
@@ -3438,7 +3507,7 @@ def main() -> int:
     try:
         (
             pszInputFileFullPath, pszStartMondayArgument, objMappingPath,
-            pszOrderQuantityMode, pszOrderFrequency, dictMinimums,
+            pszOrderQuantityMode, pszOrderFrequency, dictMinimums, bReportSelectorSamples,
         ) = parse_command_line_arguments()
     except ValueError as objException:
         pszScriptFileName: str = os.path.basename(__file__)
@@ -3494,10 +3563,23 @@ def main() -> int:
             raise
         except Exception as objException:
             raise Step0004Error(str(objException)) from objException
-        process_input_file(
+        listSamples = process_input_file(
             pszInputFileFullPath, objStartMonday, objMappingPath,
             pszOrderQuantityMode, pszOrderFrequency, dictMinimums,
         )
+        if bReportSelectorSamples:
+            print(SELECTOR_SAMPLE_LIST_PREFIX + json.dumps(listSamples))
+        else:
+            try:
+                objSampleDirectory = save_selector_samples(listSamples)
+            except OSError as objException:
+                raise Step0008Error("Selector用Excelをまとめて保存できません。" + str(objException)) from objException
+            if objSampleDirectory is not None:
+                print(SELECTOR_SAMPLE_DIRECTORY_PREFIX + str(objSampleDirectory))
+                try:
+                    open_selector_sample_directory(objSampleDirectory)
+                except OSError as objException:
+                    print("警告: 保存先をエクスプローラーで開けません。" + str(objException))
     except Step0008Error as objException:
         report_processing_error(
             pszInputFileFullPath,
