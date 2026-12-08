@@ -10,7 +10,7 @@ from AsahiSingleOrderStoreCountAdjuster_Cmd import WORKBOOK_ERRORS, adjust_file
 
 WINDOW_TITLE = "Selector用Excelの店舗数調整"
 WINDOW_CLASS = "AsahiSingleOrderStoreCountAdjusterDnd"
-DROP_PROMPT = "Selector用Excel（.xlsx）をここにドラッグ＆ドロップしてください。"
+DROP_PROMPT = "Selector用Excel（.xlsx）をここにドラッグ＆ドロップすると、週全体と曜日別の発注あり店舗数を調整できます。"
 
 
 def show_message(handle: int, text: str, *, error: bool = False) -> None:
