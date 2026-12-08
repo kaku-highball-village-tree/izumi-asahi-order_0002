@@ -1,4 +1,4 @@
-"""Selector用Excelの地区内の各枠で、発注あり店舗数を調整します。"""
+"""Selector用Excelの地区内の各枠で、週全体と曜日別の発注あり店舗数を調整します。"""
 
 import argparse
 import os
@@ -7,7 +7,8 @@ import re
 import sys
 import tempfile
 import tkinter as tk
-from dataclasses import dataclass, replace
+from collections import deque
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -68,6 +69,15 @@ class OrderTable:
 class StoreAdjustment:
     added: list[Store]
     removed: list[Store]
+    updated: list[tuple[Store, Store]] = field(default_factory=list)
+
+
+@dataclass
+class ScheduleEdge:
+    destination: int
+    reverse_index: int
+    capacity: int
+    cost: int
 
 
 def normalize_store_code(value: str) -> str:
@@ -182,35 +192,135 @@ def store_counts(table: OrderTable) -> dict[str, tuple[int, int]]:
     return counts
 
 
-def plan_adjustment(table: OrderTable, targets: dict[str, int], generator: random.Random) -> StoreAdjustment:
+def assign_weekday_orders(
+    stores: list[Store], daily_targets: tuple[int, ...], generator: random.Random,
+) -> list[set[int]]:
+    """店舗を1日以上に割り当て、既存の発注を最も多く残す曜日別の店舗集合を返します。"""
+    store_count = len(stores)
+    day_count = len(WEEKDAYS)
+    first_day = store_count
+    first_new_order = first_day + day_count
+    source = first_new_order + day_count
+    sink = source + 1
+    graph: list[list[ScheduleEdge]] = [[] for _ in range(sink + 1)]
+
+    def add_edge(start: int, end: int, capacity: int, cost: int = 0) -> ScheduleEdge:
+        edge = ScheduleEdge(end, len(graph[end]), capacity, cost)
+        graph[end].append(ScheduleEdge(start, len(graph[start]), 0, -cost))
+        graph[start].append(edge)
+        return edge
+
+    existing = [
+        {index for index, store in enumerate(stores) if day < len(store.quantities) and store.quantities[day]}
+        for day in range(day_count)
+    ]
+    assignments: list[list[tuple[int, ScheduleEdge]]] = [[] for _ in WEEKDAYS]
+    for day, target in enumerate(daily_targets):
+        add_edge(first_day + day, sink, target)
+        # 空き枠への新規発注は既存数量を消さず、空き枠を超える分だけ既存発注を押し出します。
+        free_slots = max(0, target - len(existing[day]))
+        add_edge(first_new_order + day, first_day + day, free_slots)
+        add_edge(first_new_order + day, first_day + day, target - free_slots, 1)
+    for index in generator.sample(range(store_count), store_count):
+        add_edge(source, index, 1)
+        for day in generator.sample(range(day_count), day_count):
+            destination = (first_day if index in existing[day] else first_new_order) + day
+            assignments[day].append((index, add_edge(index, destination, 1)))
+
+    for _ in stores:
+        # 先に割り当てた曜日も変更できるよう、逆向きの辺を含む最小費用経路を探します。
+        costs = [float("inf")] * len(graph)
+        costs[source] = 0
+        previous: dict[int, tuple[int, ScheduleEdge]] = {}
+        pending = deque([source])
+        queued = {source}
+        while pending:
+            start = pending.popleft()
+            queued.remove(start)
+            for edge in graph[start]:
+                cost = costs[start] + edge.cost
+                end = edge.destination
+                if edge.capacity and cost < costs[end]:
+                    costs[end] = cost
+                    previous[end] = (start, edge)
+                    if end not in queued:
+                        queued.add(end)
+                        pending.append(end)
+        if sink not in previous:
+            raise ValueError("週全体と曜日別の店舗数を同時に満たせません。")
+        end = sink
+        while end != source:
+            start, edge = previous[end]
+            edge.capacity -= 1
+            graph[end][edge.reverse_index].capacity += 1
+            end = start
+
+    # 各店舗の発注を1日以上確保したあと、残りの曜日枠も既存発注から優先して埋めます。
+    schedules: list[set[int]] = []
+    for day, target in enumerate(daily_targets):
+        scheduled = {index for index, edge in assignments[day] if edge.capacity == 0}
+        preferred = sorted(existing[day] - scheduled)
+        scheduled.update(generator.sample(preferred, min(len(preferred), target - len(scheduled))))
+        remaining = sorted(set(range(store_count)) - scheduled)
+        scheduled.update(generator.sample(remaining, target - len(scheduled)))
+        schedules.append(scheduled)
+    return schedules
+
+
+def plan_adjustment(
+    table: OrderTable, targets: dict[str, int], generator: random.Random,
+    daily_targets: dict[str, tuple[int, ...]],
+) -> StoreAdjustment:
     added: list[Store] = []
     removed: list[Store] = []
+    updated: list[tuple[Store, Store]] = []
     variable = table.category == "不定貫"
     counts = store_counts(table)
     for area, (_, maximum) in counts.items():
         target = targets[area]
         if not 0 <= target <= maximum:
             raise ValueError(f"{AREA_LABELS[area]}は0～{maximum}店舗で指定してください。")
+        daily = daily_targets[area]
+        if len(daily) != len(WEEKDAYS):
+            raise ValueError(f"{AREA_LABELS[area]}は月曜～日曜の7日分を指定してください。")
+        for weekday, count in zip(WEEKDAYS, daily):
+            if not 0 <= count <= target:
+                raise ValueError(f"{AREA_LABELS[area]}の{weekday}曜は0～{target}店舗で指定してください。")
+        if sum(daily) < target:
+            raise ValueError(f"{AREA_LABELS[area]}の曜日別店舗数の合計は、週全体の{target}店舗以上にしてください。")
     if sum(targets[area] for area in table.areas) == 0:
         raise ValueError("地区全体で1店舗以上の発注あり店舗が必要です。")
 
     for area, (current, _) in counts.items():
         change = targets[area] - current
+        active = [store for store in table.stores if store.area == area and store.has_order]
+        if change == 0 and all(
+            sum(bool(store.quantities[day]) for store in active) == count
+            for day, count in enumerate(daily_targets[area])
+        ):
+            continue
+        new_stores: list[Store] = []
         if change < 0:
-            active = [store for store in table.stores if store.area == area and store.has_order]
-            removed.extend(generator.sample(active, -change))
+            selected = generator.sample(active, -change)
+            removed.extend(selected)
+            active = [store for store in active if store not in selected]
         elif change > 0:
             available = [store for store in table.candidates if store.area == area]
-            for store in generator.sample(available, change):
-                # 1～127を均等に選ぶと、7日を独立に抽選して全て0なら引き直す場合と同じ分布になります。
-                days = generator.randrange(1, 1 << len(WEEKDAYS))
-                quantities = tuple(
-                    get_order_quantity(generator.randrange(10 if variable else 12), variable)
-                    if days & (1 << day) else 0
-                    for day in range(len(WEEKDAYS))
-                )
+            new_stores = generator.sample(available, change)
+        stores = active + new_stores
+        schedules = assign_weekday_orders(stores, daily_targets[area], generator)
+        for index, store in enumerate(stores):
+            prior = store.quantities or (0,) * len(WEEKDAYS)
+            quantities = tuple(
+                (prior[day] or get_order_quantity(generator.randrange(10 if variable else 12), variable))
+                if index in scheduled else 0
+                for day, scheduled in enumerate(schedules)
+            )
+            if index >= len(active):
                 added.append(replace(store, quantities=quantities))
-    return StoreAdjustment(added, removed)
+            elif quantities != prior:
+                updated.append((store, replace(store, quantities=quantities)))
+    return StoreAdjustment(added, removed, updated)
 
 
 def apply_adjustment(sheet: Worksheet, table: OrderTable, adjustment: StoreAdjustment) -> None:
@@ -244,6 +354,12 @@ def apply_adjustment(sheet: Worksheet, table: OrderTable, adjustment: StoreAdjus
             column = FIRST_STORE_COLUMN + existing_index
         for row, quantity in enumerate(store.quantities, start=FIRST_DELIVERY_ROW):
             sheet.cell(row, column).value = quantity if quantity else None
+
+    columns = {store.code: column for column, store in enumerate(stores, FIRST_STORE_COLUMN)}
+    for before, after in adjustment.updated:
+        for row, (prior, quantity) in enumerate(zip(before.quantities, after.quantities), FIRST_DELIVERY_ROW):
+            if prior != quantity:
+                sheet.cell(row, columns[after.code]).value = quantity if quantity else None
 
 
 def next_output_path(path: Path) -> Path:
@@ -288,24 +404,28 @@ def show_preview(parent: tk.Tk, adjustment: StoreAdjustment) -> bool:
     dialog.transient(parent)
     dialog.columnconfigure(0, weight=1)
     dialog.rowconfigure(1, weight=1)
-    ttk.Label(dialog, text="追加・削除する店舗と曜日別の数量を確認してください。").grid(
+    ttk.Label(dialog, text="追加・削除・変更する店舗と、曜日ごとの数量（変更前 → 変更後）を確認してください。").grid(
         row=0, column=0, columnspan=2, sticky="w", padx=12, pady=8,
     )
     headings = ("操作", "枠", "店舗コード", "店舗名", *WEEKDAYS)
     tree = ttk.Treeview(dialog, columns=headings, show="headings", height=12)
-    for heading, width in zip(headings, (55, 60, 75, 145, *(43 for _ in WEEKDAYS))):
+    for heading, width in zip(headings, (55, 60, 75, 145, *(78 for _ in WEEKDAYS))):
         tree.heading(heading, text=heading)
         tree.column(heading, anchor="center", width=width)
     scrollbar = ttk.Scrollbar(dialog, orient="vertical", command=tree.yview)
     tree.configure(yscrollcommand=scrollbar.set)
     tree.grid(row=1, column=0, sticky="nsew", padx=(12, 0))
     scrollbar.grid(row=1, column=1, sticky="ns", padx=(0, 12))
-    if adjustment.added or adjustment.removed:
-        for label, stores in (("追加", adjustment.added), ("削除", adjustment.removed)):
-            for store in stores:
-                quantities = [str(quantity) if quantity else "" for quantity in store.quantities]
-                tree.insert("", "end", values=(label, AREA_LABELS[store.area], store.code, store.name, *quantities))
-    else:
+    no_orders = (0,) * len(WEEKDAYS)
+    changes = [
+        *(("追加", store, no_orders, store.quantities) for store in adjustment.added),
+        *(("削除", store, store.quantities, no_orders) for store in adjustment.removed),
+        *(("変更", after, before.quantities, after.quantities) for before, after in adjustment.updated),
+    ]
+    for label, store, prior, quantities in changes:
+        differences = [f"{old or '—'} → {new or '—'}" if old != new else "" for old, new in zip(prior, quantities)]
+        tree.insert("", "end", values=(label, AREA_LABELS[store.area], store.code, store.name, *differences))
+    if not changes:
         tree.insert("", "end", values=("変更なし",))
 
     confirmed = False
@@ -334,48 +454,102 @@ def select_adjustment(table: OrderTable) -> StoreAdjustment | None:
     root.resizable(False, False)
     frame = ttk.Frame(root, padding=12)
     frame.pack()
-    ttk.Label(frame, text=f"{table.district}　{table.category}").grid(row=0, columnspan=6, sticky="w", pady=(0, 8))
+    ttk.Label(frame, text=f"{table.district}　{table.category}").pack(anchor="w", pady=(0, 8))
+    weekly = ttk.LabelFrame(frame, text="週全体の発注あり店舗数", padding=8)
+    weekly.pack(fill="x")
     for column, heading in ((0, "枠"), (1, "現在"), (2, "調整後"), (5, "上限")):
-        ttk.Label(frame, text=heading).grid(row=1, column=column, padx=6)
+        ttk.Label(weekly, text=heading).grid(row=0, column=column, padx=6)
     values: dict[str, tuple[tk.StringVar, ttk.Entry]] = {}
+    daily_values: dict[str, list[tuple[tk.StringVar, ttk.Entry]]] = {}
     counts = store_counts(table)
     result = None
     generator = random.Random()
 
-    def adjust(area: str, change: int) -> None:
-        value, _ = values[area]
-        try:
-            target = int(value.get().strip())
-        except ValueError:
-            return
-        value.set(str(min(counts[area][1], max(0, target + change))))
-
-    for row, (area, (current, maximum)) in enumerate(counts.items(), start=2):
-        ttk.Label(frame, text=AREA_LABELS[area]).grid(row=row, column=0, sticky="w", padx=6, pady=3)
-        ttk.Label(frame, text=f"{current}店舗").grid(row=row, column=1, padx=6)
+    def add_controls(
+        container: ttk.Frame | ttk.LabelFrame, row: int, column: int,
+        current: int, maximum: int, weekly_value: tk.StringVar | None = None,
+    ) -> tuple[tk.StringVar, ttk.Entry]:
         value = tk.StringVar(root, value=str(current))
-        entry = ttk.Entry(frame, width=5, textvariable=value, justify="right")
-        entry.grid(row=row, column=2)
-        values[area] = (value, entry)
-        for column, (arrow, change) in enumerate((("▲", 1), ("▼", -1)), start=3):
+        entry = ttk.Entry(container, width=5, textvariable=value, justify="right")
+        entry.grid(row=row, column=column)
+
+        def adjust(change: int) -> None:
+            try:
+                target = int(value.get().strip())
+            except ValueError:
+                return
+            if weekly_value is None:
+                value.set(str(min(maximum, max(0, target + change))))
+                return
+            try:
+                limit = min(maximum, int(weekly_value.get().strip()))
+            except ValueError:
+                limit = maximum
+            if (change < 0 and target > 0) or (change > 0 and 0 <= target < limit):
+                value.set(str(target + change))
+
+        for offset, (arrow, change) in enumerate((("▲", 1), ("▼", -1)), start=1):
             ttk.Button(
-                frame, text=arrow, width=3, command=lambda a=area, c=change: adjust(a, c),
-            ).grid(row=row, column=column, padx=1)
-        ttk.Label(frame, text=f"{maximum}店舗").grid(row=row, column=5, padx=6)
+                container, text=arrow, width=3, command=lambda c=change: adjust(c),
+            ).grid(row=row, column=column + offset, padx=1)
+        return value, entry
+
+    for row, (area, (current, maximum)) in enumerate(counts.items(), start=1):
+        ttk.Label(weekly, text=AREA_LABELS[area]).grid(row=row, column=0, sticky="w", padx=6, pady=3)
+        ttk.Label(weekly, text=f"{current}店舗").grid(row=row, column=1, padx=6)
+        values[area] = add_controls(weekly, row, 2, current, maximum)
+        ttk.Label(weekly, text=f"{maximum}店舗").grid(row=row, column=5, padx=6)
+
+    daily = ttk.LabelFrame(frame, text="曜日別の発注あり店舗数", padding=8)
+    daily.pack(fill="x", pady=(8, 0))
+    for group, (area, (_, maximum)) in enumerate(counts.items()):
+        column = 1 + group * 4
+        ttk.Label(daily, text=AREA_LABELS[area]).grid(row=0, column=column, columnspan=4)
+        ttk.Label(daily, text="現在").grid(row=1, column=column, padx=4)
+        ttk.Label(daily, text="調整後").grid(row=1, column=column + 1)
+        daily_values[area] = []
+        for day, weekday in enumerate(WEEKDAYS):
+            row = day + 2
+            if group == 0:
+                ttk.Label(daily, text=f"{weekday}曜").grid(row=row, column=0, padx=(0, 8), pady=2)
+            current = sum(
+                bool(store.quantities[day]) for store in table.stores if store.area == area
+            )
+            ttk.Label(daily, text=str(current)).grid(row=row, column=column, padx=4)
+            daily_values[area].append(add_controls(daily, row, column + 1, current, maximum, values[area][0]))
+
+    def read_target(field: tuple[tk.StringVar, ttk.Entry], maximum: int, label: str) -> int | None:
+        value, entry = field
+        content = value.get().strip()
+        if re.fullmatch(r"[0-9０-９]+", content):
+            try:
+                target = int(content)
+            except ValueError:
+                target = maximum + 1
+            if target <= maximum:
+                return target
+        messagebox.showerror("店舗数", f"{label}は0～{maximum}店舗で指定してください。", parent=root)
+        entry.focus_set()
+        return None
 
     def preview() -> None:
         nonlocal result
         targets: dict[str, int] = {}
-        for area, (value, entry) in values.items():
-            text = value.get().strip()
-            maximum = counts[area][1]
-            if not re.fullmatch(r"[0-9０-９]+", text) or int(text) > maximum:
-                messagebox.showerror("店舗数", f"{AREA_LABELS[area]}は0～{maximum}店舗で指定してください。", parent=root)
-                entry.focus_set()
+        daily_targets: dict[str, tuple[int, ...]] = {}
+        for area, field in values.items():
+            target = read_target(field, counts[area][1], f"{AREA_LABELS[area]}の週全体")
+            if target is None:
                 return
-            targets[area] = int(text)
+            targets[area] = target
+            weekdays = []
+            for weekday, daily_field in zip(WEEKDAYS, daily_values[area]):
+                count = read_target(daily_field, target, f"{AREA_LABELS[area]}の{weekday}曜")
+                if count is None:
+                    return
+                weekdays.append(count)
+            daily_targets[area] = tuple(weekdays)
         try:
-            adjustment = plan_adjustment(table, targets, generator)
+            adjustment = plan_adjustment(table, targets, generator, daily_targets)
         except ValueError as error:
             messagebox.showerror("店舗数", str(error), parent=root)
             return
@@ -384,7 +558,7 @@ def select_adjustment(table: OrderTable) -> StoreAdjustment | None:
             root.quit()
 
     buttons = ttk.Frame(frame, padding=(0, 8, 0, 0))
-    buttons.grid(columnspan=6)
+    buttons.pack()
     ttk.Button(buttons, text="キャンセル", command=root.quit).pack(side=tk.LEFT, padx=4)
     ttk.Button(buttons, text="確認", command=preview).pack(side=tk.LEFT, padx=4)
     root.protocol("WM_DELETE_WINDOW", root.quit)
