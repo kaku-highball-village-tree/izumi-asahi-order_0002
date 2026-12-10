@@ -50,42 +50,6 @@ SELECTOR_HEADERS = (
     STEP0002_HEADERS[:P_PRODUCT_CODE_INDEX] + STEP0002_HEADERS[P_PRODUCT_CODE_INDEX + 1:]
 )
 WEEKDAYS: tuple[str, ...] = ("月", "火", "水", "木", "金", "土", "日")
-STORE_DEFINITIONS: tuple[tuple[str, str], ...] = (
-    ("2", "光の森"), ("3", "学園"), ("4", "ゆめタウン呉"),
-    ("6", "サンモール"), ("7", "大川"), ("10", "中津"),
-    ("11", "夢彩都"), ("13", "安古市"), ("16", "倉敷"),
-    ("17", "大牟田"), ("18", "南岩国"), ("19", "平島"),
-    ("20", "蔵王"), ("21", "サンピアン"), ("22", "柳井"),
-    ("24", "高梁"), ("25", "東広島"), ("26", "黒瀬"),
-    ("28", "井原"), ("29", "江田島"), ("30", "八代"),
-    ("31", "吉田"), ("33", "久世"), ("34", "長府"),
-    ("35", "新南陽"), ("36", "山陽"), ("37", "浜田"),
-    ("38", "益田"), ("39", "斐川"), ("40", "高松"),
-    ("41", "行橋"), ("45", "川尻"), ("46", "武雄"),
-    ("47", "YM浜田"), ("48", "美作"), ("49", "八本松"),
-    ("50", "防府"), ("51", "邑久"), ("52", "遠賀"),
-    ("53", "筑紫野"), ("54", "宇部"), ("55", "丹波"),
-    ("56", "山口"), ("57", "大竹"), ("58", "博多"),
-    ("59", "八女"), ("61", "赤間"), ("63", "神西"),
-    ("66", "八木"), ("68", "府中"), ("69", "八幡"),
-    ("70", "久留米"), ("74", "己斐"), ("76", "はません"),
-    ("80", "尾道"), ("82", "沼田"), ("86", "シティモール"),
-    ("101", "佐賀"), ("102", "別府"), ("103", "広島"),
-    ("104", "出雲"), ("105", "三豊"), ("106", "丸亀"),
-    ("107", "みゆき"), ("108", "ゆめシティ"), ("109", "うきは"),
-    ("110", "津山"), ("111", "徳島"), ("112", "小倉東"),
-    ("114", "下関駅"), ("115", "新宮"), ("116", "西栄"),
-    ("117", "田崎"), ("118", "玉名"), ("119", "阿賀"),
-    ("120", "二葉の里"), ("121", "下関"), ("122", "松橋"),
-    ("123", "大江"), ("124", "柳川"), ("125", "廿日市"),
-    ("126", "YMさが"), ("127", "筑後"), ("128", "徳山"),
-    ("131", "ＬＥＣＴ"), ("132", "南行橋"), ("133", "江津"),
-    ("134", "福津"), ("135", "姫路"), ("136", "下松"),
-    ("139", "福山"), ("140", "城野"), ("141", "南小野田"),
-    ("143", "日田"), ("144", "青山"), ("145", "西条"),
-    ("146", "飯塚"), ("147", "新大村"), ("148", "祇園"),
-    ("151", "五日市"),
-)
 SUPPORTED_EXTENSIONS: set[str] = {".xlsx", ".tsv", ".csv"}
 AREA_STORE_MAPPING_FILE_NAME: str = "AsahiOrderAreaStoreMapping_対応表.txt"
 SELECTOR_SAMPLE_PREFIX = "products_order_sample"
@@ -363,12 +327,13 @@ def select_order_options(
     dictInitialMinimums: dict[str, int] | None = None,
     *,
     objMappingPath: Path | None = None,
+    listMappingRows: StoreMappingRows | None = None,
 ) -> tuple[str, str, dict[str, int]] | None:
     """貫区分、発注の入りやすさ、最低発注店舗数を選択します。"""
-    if objMappingPath is None:
-        objMappingPath = get_default_mapping_file_path()
+    if listMappingRows is None:
+        listMappingRows = read_product_store_mapping(objMappingPath or get_default_mapping_file_path())
     dictColumns = get_minimum_order_store_columns(
-        read_product_store_mapping(objMappingPath),
+        listMappingRows,
         set(MINIMUM_ORDER_AREA_NAMES) | set(STEP0008_DISTRICT_AREAS),
     )
     dictLimits = {pszLabel: len(listColumns) for pszLabel, listColumns in dictColumns.items()}
@@ -1106,22 +1071,6 @@ def save_step0004_tsv_template(
         objWriter.writerows(listStep0004Rows)
 
 
-def validate_store_definitions() -> None:
-    """店舗定義が100件で、店舗番号が一意かつ端点が仕様どおりか確認します。"""
-    if len(STORE_DEFINITIONS) != 100:
-        raise ValueError(
-            "店舗定義数が100件ではありません。店舗定義数 = "
-            + str(len(STORE_DEFINITIONS))
-        )
-    listStoreCodes: list[str] = [pszCode for pszCode, _ in STORE_DEFINITIONS]
-    if len(set(listStoreCodes)) != len(listStoreCodes):
-        raise ValueError("店舗番号が重複しています。")
-    if STORE_DEFINITIONS[0] != ("2", "光の森"):
-        raise ValueError("先頭の店舗定義が2／光の森ではありません。")
-    if STORE_DEFINITIONS[-1] != ("151", "五日市"):
-        raise ValueError("末尾の店舗定義が151／五日市ではありません。")
-
-
 def build_step0005_random_seed(
     pszInputFileFullPath: str, objStartMonday: date
 ) -> int:
@@ -1288,16 +1237,15 @@ def build_step0005_rows(
     listStep0004Rows: list[list[str]],
     pszInputFileFullPath: str,
     objStartMonday: date,
+    listMappingRows: StoreMappingRows,
     pszOrderQuantityMode: str = "fixed",
     pszOrderFrequency: str = DEFAULT_ORDER_FREQUENCY,
 ) -> list[list[object]]:
-    """処理0004の14列へ、独立抽選した100店舗分の値を追加します。"""
-    validate_store_definitions()
+    """処理0004の14列へ、対応表の全店舗分の発注数量を追加します。"""
     objRandom = random.Random(
         build_step0005_random_seed(pszInputFileFullPath, objStartMonday)
     )
     listStep0005Rows: list[list[object]] = []
-    iExpectedColumnCount: int = len(STEP0002_HEADERS) + len(STORE_DEFINITIONS)
     for listStep0004Row in listStep0004Rows:
         if len(listStep0004Row) != len(STEP0002_HEADERS):
             raise ValueError(
@@ -1306,31 +1254,34 @@ def build_step0005_rows(
             )
         listStoreValues: list[int | float | None] = [
             generate_store_random_value(objRandom, pszOrderQuantityMode, pszOrderFrequency)
-            for _ in STORE_DEFINITIONS
+            for _ in listMappingRows
         ]
-        listStep0005Row: list[object] = listStep0004Row.copy() + listStoreValues
-        if len(listStep0005Row) != iExpectedColumnCount:
-            raise ValueError(
-                "step0005のデータ行が114列ではありません。列数 = "
-                + str(len(listStep0005Row))
-            )
-        listStep0005Rows.append(listStep0005Row)
+        listStep0005Rows.append(listStep0004Row + listStoreValues)
     return listStep0005Rows
 
 
+def build_step0005_headers(listMappingRows: StoreMappingRows) -> list[list[str]]:
+    """対応表の掲載順で店舗コードと店舗略称のヘッダーを作ります。"""
+    return [
+        [""] * len(STEP0002_HEADERS) + [pszCode for _, _, pszCode, _ in listMappingRows],
+        list(STEP0002_HEADERS) + [pszName for _, _, _, pszName in listMappingRows],
+    ]
+
+
 def save_step0005_excel_template(
-    objOutputPath: Path, listStep0005Rows: list[list[object]]
+    objOutputPath: Path, listStep0005Rows: list[list[object]], listMappingRows: StoreMappingRows,
 ) -> None:
-    """2行ヘッダーと100店舗列を持つ処理0005のExcelを保存します。"""
+    """2行ヘッダーと対応表の店舗列を持つ処理0005のExcelを保存します。"""
     objWorkbook: Workbook = Workbook()
     objWorksheet: Worksheet = objWorkbook.active
-    listStoreCodes: list[str] = [pszCode for pszCode, _ in STORE_DEFINITIONS]
-    listStoreNames: list[str] = [pszName for _, pszName in STORE_DEFINITIONS]
-    objWorksheet.append([""] * len(STEP0002_HEADERS) + listStoreCodes)
-    objWorksheet.append(list(STEP0002_HEADERS) + listStoreNames)
-    for iColumn in range(len(STEP0002_HEADERS) + 1, len(STEP0002_HEADERS) + 101):
+    listHeaders = build_step0005_headers(listMappingRows)
+    iExpectedColumns = len(listHeaders[0])
+    for listHeader in listHeaders:
+        objWorksheet.append(listHeader)
+    for iColumn in range(len(STEP0002_HEADERS) + 1, iExpectedColumns + 1):
         objWorksheet.cell(row=1, column=iColumn).number_format = "@"
     for listValues in listStep0005Rows:
+        validate_step0005_row_width(listValues, iExpectedColumns)
         listExcelValues: list[object] = listValues.copy()
         listExcelValues[0] = datetime.strptime(str(listValues[0]), "%Y/%m/%d").date()
         objWorksheet.append(listExcelValues)
@@ -1338,31 +1289,28 @@ def save_step0005_excel_template(
         objWorksheet.cell(row=iOutputRow, column=1).number_format = "yyyy/mm/dd"
         objWorksheet.cell(row=iOutputRow, column=5).number_format = "@"
         objWorksheet.cell(row=iOutputRow, column=6).number_format = "@"
-    if objWorksheet.max_column != 114:
-        raise ValueError(
-            "step0005 Excelの最終列がDJ列ではありません。列数 = "
-            + str(objWorksheet.max_column)
-        )
     objWorkbook.save(objOutputPath)
 
 
 def save_step0005_tsv_template(
-    objOutputPath: Path, listStep0005Rows: list[list[object]]
+    objOutputPath: Path, listStep0005Rows: list[list[object]], listMappingRows: StoreMappingRows,
 ) -> None:
-    """処理0005の114列TSVをUTF-8 BOMなし、CRLFで保存します。"""
-    listStoreCodes: list[str] = [pszCode for pszCode, _ in STORE_DEFINITIONS]
-    listStoreNames: list[str] = [pszName for _, pszName in STORE_DEFINITIONS]
+    """処理0005のTSVをUTF-8 BOMなし、CRLFで保存します。"""
+    listHeaders = build_step0005_headers(listMappingRows)
+    iExpectedColumns = len(listHeaders[0])
     with objOutputPath.open(mode="w", encoding="utf-8", newline="") as objFile:
         objWriter = csv.writer(objFile, delimiter="\t", lineterminator="\r\n")
-        objWriter.writerow([""] * len(STEP0002_HEADERS) + listStoreCodes)
-        objWriter.writerow(list(STEP0002_HEADERS) + listStoreNames)
+        objWriter.writerows(listHeaders)
         for listValues in listStep0005Rows:
-            if len(listValues) != 114:
-                raise ValueError(
-                    "step0005 TSVのデータ行が114列ではありません。列数 = "
-                    + str(len(listValues))
-                )
+            validate_step0005_row_width(listValues, iExpectedColumns)
             objWriter.writerow(listValues)
+
+
+def validate_step0005_row_width(listValues: list[object], iExpectedColumns: int) -> None:
+    if len(listValues) != iExpectedColumns:
+        raise ValueError(
+            f"step0005のデータ行が{iExpectedColumns}列ではありません。列数 = {len(listValues)}"
+        )
 
 
 def replace_output_files(
@@ -1525,9 +1473,11 @@ def process_step0005_files(
     objStep0004ExcelPath: Path,
     objStep0004TsvPath: Path,
     objStartMonday: date,
+    objMappingPath: Path | None = None,
 ) -> tuple[Path, Path, int, int, int, Path | None]:
-    """処理0004の両出力を比較し、100店舗列を持つ処理0005を作成します。"""
+    """処理0004の両出力を比較し、対応表の店舗列を持つ処理0005を作成します。"""
     try:
+        listMappingRows = read_product_store_mapping(objMappingPath or get_default_mapping_file_path())
         listExcelRows: list[list[str]] = read_step0002_excel_rows(
             objStep0004ExcelPath, "step0004"
         )
@@ -1541,7 +1491,7 @@ def process_step0005_files(
             )
         )
         listStep0005Rows: list[list[object]] = build_step0005_rows(
-            listRetainedRows, pszInputFileFullPath, objStartMonday
+            listRetainedRows, pszInputFileFullPath, objStartMonday, listMappingRows,
         )
 
         objExcelOutputPath, objTsvOutputPath = get_step0005_output_file_paths(
@@ -1552,8 +1502,8 @@ def process_step0005_files(
         objWarningPath: Path = get_step0005_warning_file_path(pszInputFileFullPath)
         objTemporaryWarningPath: Path | None = None
         try:
-            save_step0005_excel_template(objTemporaryExcelPath, listStep0005Rows)
-            save_step0005_tsv_template(objTemporaryTsvPath, listStep0005Rows)
+            save_step0005_excel_template(objTemporaryExcelPath, listStep0005Rows, listMappingRows)
+            save_step0005_tsv_template(objTemporaryTsvPath, listStep0005Rows, listMappingRows)
             if iKeptProductCount == 0 and iRemovedProductCount > 0:
                 objTemporaryWarningPath = create_temporary_path(objWarningPath, ".txt")
                 pszWarningMessage: str = (
@@ -2539,19 +2489,6 @@ def validate_saved_step0003_pair(objExcelPath: Path, objTsvPath: Path, pszStep: 
     validate_step0002_outputs_match(listExcelRows, listTsvRows, pszStep)
 
 
-def build_step0005_table_rows(listStep0005Rows: list[list[object]]) -> list[list[str]]:
-    """処理0005のデータへ2行ヘッダーを加えた文字列表を返します。"""
-    listStoreCodes: list[str] = [pszCode for pszCode, _ in STORE_DEFINITIONS]
-    listStoreNames: list[str] = [pszName for _, pszName in STORE_DEFINITIONS]
-    listTableRows: list[list[str]] = [
-        [""] * len(STEP0002_HEADERS) + listStoreCodes,
-        list(STEP0002_HEADERS) + listStoreNames,
-    ]
-    for listRow in listStep0005Rows:
-        listTableRows.append([normalize_text(objValue) for objValue in listRow])
-    return listTableRows
-
-
 def commit_product_output_set(
     dictTemporaryOutputs: dict[Path, Path], objProgress: ProductProcessingProgress
 ) -> None:
@@ -2674,6 +2611,7 @@ def process_product_step0005_files(
     objStep0004TsvPath: Path,
     objStartMonday: date,
     objProgress: ProductProcessingProgress,
+    listMappingRows: StoreMappingRows,
     pszOrderQuantityMode: str = "fixed",
     pszOrderFrequency: str = DEFAULT_ORDER_FREQUENCY,
     listMinimumTargets: MinimumOrderTargets | None = None,
@@ -2692,7 +2630,7 @@ def process_product_step0005_files(
         listExcelRows, pszProductSeedPath, objStartMonday
     )
     listRows = build_step0005_rows(
-        listRetainedRows, pszProductSeedPath, objStartMonday,
+        listRetainedRows, pszProductSeedPath, objStartMonday, listMappingRows,
         pszOrderQuantityMode, pszOrderFrequency,
     )
     if listRows and listMinimumTargets:
@@ -2710,8 +2648,8 @@ def process_product_step0005_files(
         objTsvTemp = create_product_temporary_output(
             objTsvPath, dictTemporaryOutputs, objProgress
         )
-        save_step0005_excel_template(objExcelTemp, listRows)
-        save_step0005_tsv_template(objTsvTemp, listRows)
+        save_step0005_excel_template(objExcelTemp, listRows, listMappingRows)
+        save_step0005_tsv_template(objTsvTemp, listRows, listMappingRows)
         validate_step0005_tables_match(
             read_step0005_excel_table(objExcelTemp),
             read_step0005_tsv_table(objTsvTemp),
@@ -3021,8 +2959,8 @@ def build_product_step0008_rows(
     return listMergedRows
 
 
-def get_step0008_area(pszCenter: str, pszArea: str | None, pszCode: str) -> str | None:
-    """発注のある店舗を対応表の配送センター名・エリア名で振り分けます。"""
+def get_step0008_area(pszCenter: str, pszArea: str | None, pszCode: str) -> str:
+    """店舗を対応表の配送センター名・エリア名で振り分けます。"""
     if pszCenter in STEP0008_DISTRICT_AREAS["九州地区"]:
         return pszCenter
 
@@ -3042,31 +2980,26 @@ def get_step0008_area(pszCenter: str, pszArea: str | None, pszCode: str) -> str 
         raise ValueError(
             f"店舗対応表のエリア名が不正です。店舗コード = {pszCode}、エリア名 = {pszArea!r}"
         )
-    return None
+    raise ValueError(
+        f"広島地区・九州地区の枠に振り分けられません。店舗コード = {pszCode}、"
+        f"配送センター名 = {pszCenter!r}、エリア名 = {pszArea!r}"
+    )
 
 
 def get_minimum_order_store_columns(
     listMappingRows: StoreMappingRows, setLabels: set[str],
 ) -> dict[str, list[int]]:
-    """対応表と固定店舗一覧を照合し、地区・枠ごとの対象店舗列を返します。"""
+    """対応表の掲載順で、地区・枠ごとの対象店舗列を返します。"""
     dictAreaColumns: dict[str, list[int]] = {}
-    dictStoreLocations = {
-        pszCode: (pszCenter, pszArea) for pszCenter, pszArea, pszCode, _ in listMappingRows
-    }
     dictGroups = {pszLabel: (pszArea,) for pszLabel, pszArea in MINIMUM_ORDER_AREA_NAMES.items()}
     dictGroups.update(STEP0008_DISTRICT_AREAS)
     listGroups = [
         (pszLabel, tupleAreas) for pszLabel, tupleAreas in dictGroups.items() if pszLabel in setLabels
     ]
     setTargetAreas = {pszArea for _, tupleAreas in listGroups for pszArea in tupleAreas}
-    bNeedsHiroshima = not setTargetAreas.isdisjoint(STEP0008_DISTRICT_AREAS["広島地区"])
-    for iColumn, (pszCode, _) in enumerate(STORE_DEFINITIONS, start=len(STEP0002_HEADERS)):
-        if pszCode not in dictStoreLocations:
-            continue
-        pszCenter, pszMappedArea = dictStoreLocations[pszCode]
-        # 九州だけを対象にする場合は、広島地区の転送先を判定する必要がありません。
-        if not bNeedsHiroshima and pszCenter not in STEP0008_DISTRICT_AREAS["九州地区"]:
-            continue
+    for iColumn, (pszCenter, pszMappedArea, pszCode, _) in enumerate(
+        listMappingRows, start=len(STEP0002_HEADERS),
+    ):
         pszArea = get_step0008_area(pszCenter, pszMappedArea, pszCode)
         if pszArea in setTargetAreas:
             dictAreaColumns.setdefault(pszArea, []).append(iColumn)
@@ -3113,14 +3046,16 @@ def process_product_step0008_files(
     iCommonColumns = len(STEP0002_HEADERS)
     dictAreaColumns: dict[str, list[int]] = {}
     if listMergedRows:
-        for iColumn, pszCode in enumerate(listMergedRows[0][iCommonColumns:], iCommonColumns):
-            pszCode = pszCode.strip()
-            if pszCode not in dictStoreLocations:
-                raise ValueError(f"店舗対応表に店舗コードがありません。店舗コード = {pszCode}")
-            pszCenter, pszMappedArea = dictStoreLocations[pszCode]
-            pszArea = get_step0008_area(pszCenter, pszMappedArea, pszCode)
-            if pszArea is not None:
-                dictAreaColumns.setdefault(pszArea, []).append(iColumn)
+        dictStoreColumns = {
+            pszCode.strip(): iColumn
+            for iColumn, pszCode in enumerate(listMergedRows[0][iCommonColumns:], iCommonColumns)
+        }
+        for pszCode in dictStoreColumns.keys() - dictStoreLocations.keys():
+            raise ValueError(f"店舗対応表に店舗コードがありません。店舗コード = {pszCode}")
+        for pszCode, (pszCenter, pszMappedArea) in dictStoreLocations.items():
+            if pszCode in dictStoreColumns:
+                pszArea = get_step0008_area(pszCenter, pszMappedArea, pszCode)
+                dictAreaColumns.setdefault(pszArea, []).append(dictStoreColumns[pszCode])
 
     pszWeightCategory = ORDER_QUANTITY_MODES[pszOrderQuantityMode]
     for pszDistrict, tupleAreas in STEP0008_DISTRICT_AREAS.items():
@@ -3179,9 +3114,12 @@ def process_product_step0008_files(
 
 
 def read_product_store_mapping(objMappingPath: Path) -> StoreMappingRows:
-    """商品別処理で使う店舗対応表を読み込みます。"""
+    """発注生成前に、対応表の全店舗を地区・枠へ振り分けられることを確認します。"""
     try:
-        return read_area_store_mapping_rows(objMappingPath)
+        listMappingRows = read_area_store_mapping_rows(objMappingPath)
+        for pszCenter, pszArea, pszCode, _ in listMappingRows:
+            get_step0008_area(pszCenter, pszArea, pszCode)
+        return listMappingRows
     except (OSError, ValueError, csv.Error) as objException:
         raise ValueError("店舗対応表を読み込めません。" + str(objException)) from objException
 
@@ -3265,6 +3203,7 @@ def process_product_file_pipeline(
                 objStep0004TsvPath,
                 objStartMonday,
                 objProgress,
+                listMappingRows,
                 pszOrderQuantityMode,
                 pszOrderFrequency,
                 listMinimumTargets,
@@ -3325,6 +3264,8 @@ def process_input_file(
     pszOrderQuantityMode: str = "fixed",
     pszOrderFrequency: str = DEFAULT_ORDER_FREQUENCY,
     dictMinimums: dict[str, int] | None = None,
+    *,
+    listMappingRows: StoreMappingRows | None = None,
 ) -> list[tuple[str, str]]:
     """処理0001～0008を行い、Selector用Excelのコピー元と保存名を返します。"""
     validate_start_monday(objStartMonday)
@@ -3337,10 +3278,10 @@ def process_input_file(
     else:
         listProductRows = read_delimited_rows(pszValidatedPath)
     validate_product_count(listProductRows)
-    listMappingRows: StoreMappingRows | None = None
+    if listMappingRows is None:
+        listMappingRows = read_product_store_mapping(objMappingPath)
     listMinimumTargets: MinimumOrderTargets | None = None
     if dictMinimums and any(dictMinimums.values()):
-        listMappingRows = read_product_store_mapping(objMappingPath)
         try:
             listMinimumTargets = prepare_minimum_order_targets(dictMinimums, listMappingRows)
         except ValueError as objException:
@@ -3537,9 +3478,10 @@ def main() -> int:
             )
         return 1
     try:
+        listMappingRows = read_product_store_mapping(objMappingPath)
         if pszOrderQuantityMode is None:
             tupleOrderOptions = select_order_options(
-                pszOrderFrequency, dictMinimums, objMappingPath=objMappingPath,
+                pszOrderFrequency, dictMinimums, listMappingRows=listMappingRows,
             )
             if tupleOrderOptions is None:
                 report_processing_error(
@@ -3566,6 +3508,7 @@ def main() -> int:
         listSamples = process_input_file(
             pszInputFileFullPath, objStartMonday, objMappingPath,
             pszOrderQuantityMode, pszOrderFrequency, dictMinimums,
+            listMappingRows=listMappingRows,
         )
         if bReportSelectorSamples:
             print(SELECTOR_SAMPLE_LIST_PREFIX + json.dumps(listSamples))
