@@ -9,8 +9,10 @@
 
 import json
 import os
+import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 import win32api
@@ -138,6 +140,8 @@ def draw_instruction_text(iWindowHandle: int) -> None:
         + str(PRODUCT_DELETE_PROBABILITY * 100)
         + "%の独立した削除抽選を行います。\n"
         "プログラムと同じフォルダーの配送センター・店舗対応表（3列または4列）を使用します。\n"
+        "対応表の全店舗を発注サンプルの対象とし、地区・枠の上限も対応表から算出します。\n"
+        "振り分け先のない店舗がある場合は、店舗コードと理由を表示して発注生成前に停止します。\n"
         "同じフォルダーにstep0001～step0008のXLSX・TSVを作成します。\n"
         "step0007では配送センターごとに発注のない商品を除外します。\n"
         "step0008では、対応表で広島地区・九州地区に分け、Selector用Excelも作成します。\n"
@@ -163,6 +167,7 @@ def window_proc(
         return 0
     if iMessage == win32con.WM_DROPFILES:
         iDropHandle: int = iWparam
+        objMappingSnapshotDirectory = None
         try:
             iFileCount: int = win32api.DragQueryFile(iDropHandle, -1)
             if iFileCount < 1:
@@ -192,7 +197,10 @@ def window_proc(
                 show_error_message_box(pszMappingError, WINDOW_TITLE)
                 return 0
             try:
-                tupleOrderOptions = select_order_options(objMappingPath=Path(pszMappingFileFullPath))
+                objMappingSnapshotDirectory = tempfile.TemporaryDirectory()
+                objMappingSnapshotPath = Path(objMappingSnapshotDirectory.name) / MAPPING_FILE_NAME
+                shutil.copyfile(pszMappingFileFullPath, objMappingSnapshotPath)
+                tupleOrderOptions = select_order_options(objMappingPath=objMappingSnapshotPath)
                 if tupleOrderOptions is None:
                     raise ValueError(
                         "貫区分の選択がキャンセルされたため、処理を中止しました。"
@@ -245,7 +253,7 @@ def window_proc(
             for pszDroppedFilePath in listDroppedFilePaths:
                 bIsSuccess, pszResultMessage = (
                     run_asahi_single_order_template_maker_cmd(
-                        pszDroppedFilePath, pszStartMonday, pszMappingFileFullPath,
+                        pszDroppedFilePath, pszStartMonday, str(objMappingSnapshotPath),
                         pszOrderQuantityMode,
                         pszOrderFrequency,
                         dictMinimums,
@@ -308,7 +316,11 @@ def window_proc(
                     pszMessage += "\n\n" + "\n".join(listSuccessMessages)
                 show_message_box(pszMessage, WINDOW_TITLE)
         finally:
-            win32api.DragFinish(iDropHandle)
+            try:
+                if objMappingSnapshotDirectory is not None:
+                    objMappingSnapshotDirectory.cleanup()
+            finally:
+                win32api.DragFinish(iDropHandle)
         return 0
     if iMessage == win32con.WM_PAINT:
         draw_instruction_text(iWindowHandle)
