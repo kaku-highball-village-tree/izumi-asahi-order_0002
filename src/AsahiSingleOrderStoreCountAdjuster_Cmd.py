@@ -24,7 +24,6 @@ from AsahiSingleOrderTemplateMaker_Cmd import (
     ORDER_QUANTITY_MODES,
     SELECTOR_HEADERS,
     STEP0008_DISTRICT_AREAS,
-    STORE_DEFINITIONS,
     WEEKDAYS,
     get_default_mapping_file_path,
     get_order_quantity,
@@ -128,12 +127,12 @@ def read_order_table(sheet: Worksheet, mapping_path: Path) -> OrderTable:
     ):
         raise ValueError("納品日は月曜から日曜までの連続した7日間が必要です。")
 
-    locations: dict[str, tuple[str, str | None, str]] = {}
-    for center, area, raw_code, name in read_product_store_mapping(mapping_path):
+    locations: dict[str, tuple[str, str]] = {}
+    for center, mapped_area, raw_code, name in read_product_store_mapping(mapping_path):
         code = normalize_store_code(raw_code)
         if code in locations:
             raise ValueError(f"店舗対応表で店舗コードが重複しています。店舗コード = {code}")
-        locations[code] = (center, area, name)
+        locations[code] = (get_step0008_area(center, mapped_area, code), name)
 
     stores: list[Store] = []
     seen: set[str] = set()
@@ -147,10 +146,7 @@ def read_order_table(sheet: Worksheet, mapping_path: Path) -> OrderTable:
             raise ValueError(f"店舗名が空欄です。店舗コード = {code}")
         if code not in locations:
             raise ValueError(f"店舗対応表に店舗コードがありません。店舗コード = {code}")
-        center, mapped_area, _ = locations[code]
-        area = get_step0008_area(center, mapped_area, code)
-        if area is None:
-            raise ValueError(f"店舗の地区を判定できません。店舗コード = {code}")
+        area, _ = locations[code]
         quantities = tuple(
             read_quantity(rows[row - 1][column - 1], category, sheet.cell(row, column).coordinate)
             for row in range(FIRST_DELIVERY_ROW, FIRST_DELIVERY_ROW + len(WEEKDAYS))
@@ -167,19 +163,14 @@ def read_order_table(sheet: Worksheet, mapping_path: Path) -> OrderTable:
     areas = STEP0008_DISTRICT_AREAS[district]
     existing = {store.code: store for store in stores}
     candidates: list[Store] = []
-    for code, _ in STORE_DEFINITIONS:
-        if code not in locations:
+    for code, (area, name) in locations.items():
+        if area not in areas:
             continue
-        if code in existing:
-            if not existing[code].has_order:
-                candidates.append(existing[code])
-            continue
-        center, mapped_area, name = locations[code]
-        if (center in STEP0008_DISTRICT_AREAS["九州地区"]) != (district == "九州地区"):
-            continue
-        area = get_step0008_area(center, mapped_area, code)
-        if area in areas:
+        store = existing.get(code)
+        if store is None:
             candidates.append(Store(code, name, area))
+        elif not store.has_order:
+            candidates.append(store)
     return OrderTable(category, district, stores, candidates)
 
 
