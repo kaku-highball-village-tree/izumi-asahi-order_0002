@@ -493,12 +493,54 @@ def select_adjustment(table: OrderTable) -> StoreAdjustment | None:
 
     daily = ttk.LabelFrame(frame, text="曜日別の発注あり店舗数", padding=8)
     daily.pack(fill="x", pady=(8, 0))
+    total_row = len(WEEKDAYS) + 2
+    ttk.Label(daily, text="曜日別合計").grid(row=total_row, column=0, padx=(0, 8), pady=2)
+
+    def display_count(value: tk.StringVar) -> int | None:
+        content = value.get().strip()
+        if re.fullmatch(r"[0-9０-９]+", content):
+            try:
+                return int(content)
+            except ValueError:
+                pass
+        return None
+
+    def add_daily_summary(area: str, column: int, current_total: int) -> None:
+        total_text = tk.StringVar(root)
+        shortage_text = tk.StringVar(root)
+        ttk.Label(daily, text=str(current_total)).grid(row=total_row, column=column, padx=4)
+        ttk.Label(daily, textvariable=total_text).grid(row=total_row, column=column + 1)
+        ttk.Label(daily, textvariable=shortage_text).grid(
+            row=total_row + 1, column=column, columnspan=4, pady=(2, 0),
+        )
+        weekly_value = values[area][0]
+        weekday_values = [value for value, _ in daily_values[area]]
+
+        def update_summary(*_args: str) -> None:
+            counts_by_day = [display_count(value) for value in weekday_values]
+            if any(count is None for count in counts_by_day):
+                total_text.set("—")
+                shortage_text.set("")
+                return
+            total = sum(count for count in counts_by_day if count is not None)
+            total_text.set(str(total))
+            weekly_target = display_count(weekly_value)
+            shortage_text.set(
+                f"週間目標 {weekly_target}店舗 ／ あと{weekly_target - total}"
+                if weekly_target is not None and weekly_target > total else ""
+            )
+
+        for value in [weekly_value, *weekday_values]:
+            value.trace_add("write", update_summary)
+        update_summary()
+
     for group, (area, (_, maximum)) in enumerate(counts.items()):
         column = 1 + group * 4
         ttk.Label(daily, text=AREA_LABELS[area]).grid(row=0, column=column, columnspan=4)
         ttk.Label(daily, text="現在").grid(row=1, column=column, padx=4)
         ttk.Label(daily, text="調整後").grid(row=1, column=column + 1)
         daily_values[area] = []
+        current_total = 0
         for day, weekday in enumerate(WEEKDAYS):
             row = day + 2
             if group == 0:
@@ -506,8 +548,10 @@ def select_adjustment(table: OrderTable) -> StoreAdjustment | None:
             current = sum(
                 bool(store.quantities[day]) for store in table.stores if store.area == area
             )
+            current_total += current
             ttk.Label(daily, text=str(current)).grid(row=row, column=column, padx=4)
             daily_values[area].append(add_controls(daily, row, column + 1, current, maximum, values[area][0]))
+        add_daily_summary(area, column, current_total)
 
     def read_target(field: tuple[tk.StringVar, ttk.Entry], maximum: int, label: str) -> int | None:
         value, entry = field
