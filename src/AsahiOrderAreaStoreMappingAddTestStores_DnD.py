@@ -1,9 +1,13 @@
-"""ドロップ時に受け取った対応表について、地区別の追加件数を指定します。"""
+"""Windowsの受付ウィンドウに対応表をドロップして、地区別の追加件数を指定します。"""
 
 import sys
 import tkinter as tk
 from pathlib import Path
 from tkinter import messagebox, ttk
+
+import win32api
+import win32con
+import win32gui
 
 from AsahiOrderAreaStoreMappingAddTestStores_Cmd import (
     DEFAULT_COUNT,
@@ -19,6 +23,8 @@ from AsahiOrderAreaStoreMappingAddTestStores_Cmd import (
 
 
 WINDOW_TITLE = "テスト店舗入り対応表の作成"
+WINDOW_CLASS = "AsahiOrderAreaStoreMappingAddTestStoresDnd"
+DROP_PROMPT = f"{MAPPING_FILE_NAME} をここにドラッグ＆ドロップしてください。"
 
 
 def configure_window(root: tk.Tk, source: Path) -> None:
@@ -64,7 +70,7 @@ def configure_window(root: tk.Tk, source: Path) -> None:
             messagebox.showerror(WINDOW_TITLE, str(error), parent=root)
             return
         messagebox.showinfo(WINDOW_TITLE, f"追加件数 {sum(counts)}件\n保存先 {output.resolve()}", parent=root)
-        root.destroy()
+        root.quit()
 
     for row, (_, _, area, _) in enumerate(DISTRICTS, start=1):
         value = tk.StringVar(master=root, value=str(DEFAULT_COUNT))
@@ -96,23 +102,81 @@ def configure_window(root: tk.Tk, source: Path) -> None:
     refresh()
 
 
-def main() -> int:
+def open_count_window(source: Path) -> None:
     root = tk.Tk()
-    root.withdraw()
-    root.title(WINDOW_TITLE)
     try:
-        if len(sys.argv) != 2:
-            raise ValueError(f"このPythonファイルに {MAPPING_FILE_NAME} を1ファイルだけドロップしてください。")
-        source = Path(sys.argv[1])
-        validate_input_path(source)
-    except (OSError, ValueError) as error:
-        messagebox.showerror(WINDOW_TITLE, str(error), parent=root)
+        root.withdraw()
+        root.title(WINDOW_TITLE)
+        root.protocol("WM_DELETE_WINDOW", root.quit)
+        configure_window(root, source)
+        root.deiconify()
+        root.mainloop()
+    finally:
         root.destroy()
-        return 1
 
-    configure_window(root, source)
-    root.deiconify()
-    root.mainloop()
+
+def window_proc(handle: int, message: int, wparam: int, lparam: int) -> int:
+    if message == win32con.WM_DROPFILES:
+        try:
+            count = win32api.DragQueryFile(wparam, -1)
+            source = Path(win32api.DragQueryFile(wparam, 0)) if count == 1 else None
+        finally:
+            win32api.DragFinish(wparam)
+
+        win32gui.DragAcceptFiles(handle, False)
+        try:
+            if source is None:
+                raise ValueError(f"{MAPPING_FILE_NAME} を1ファイルだけドロップしてください。")
+            validate_input_path(source)
+            win32gui.EnableWindow(handle, False)
+            try:
+                open_count_window(source)
+            finally:
+                win32gui.EnableWindow(handle, True)
+        except (OSError, ValueError, tk.TclError) as error:
+            win32gui.MessageBox(handle, str(error), WINDOW_TITLE, win32con.MB_OK | win32con.MB_ICONERROR)
+        finally:
+            win32gui.DragAcceptFiles(handle, True)
+        return 0
+    if message == win32con.WM_PAINT:
+        context, paint = win32gui.BeginPaint(handle)
+        try:
+            _, _, right, bottom = win32gui.GetClientRect(handle)
+            win32gui.DrawText(
+                context, DROP_PROMPT, -1, (16, 16, right - 16, bottom - 16),
+                win32con.DT_LEFT | win32con.DT_TOP | win32con.DT_WORDBREAK,
+            )
+        finally:
+            win32gui.EndPaint(handle, paint)
+        return 0
+    if message == win32con.WM_DESTROY:
+        win32gui.PostQuitMessage(0)
+        return 0
+    return win32gui.DefWindowProc(handle, message, wparam, lparam)
+
+
+def main() -> int:
+    instance = win32api.GetModuleHandle(None)
+    window_class = win32gui.WNDCLASS()
+    window_class.hInstance = instance
+    window_class.lpszClassName = WINDOW_CLASS
+    window_class.lpfnWndProc = window_proc
+    window_class.hCursor = win32gui.LoadCursor(0, win32con.IDC_ARROW)
+    window_class.hbrBackground = win32con.COLOR_WINDOW + 1
+    win32gui.RegisterClass(window_class)
+
+    handle = win32gui.CreateWindowEx(
+        win32con.WS_EX_ACCEPTFILES,
+        WINDOW_CLASS,
+        WINDOW_TITLE,
+        win32con.WS_OVERLAPPED | win32con.WS_CAPTION | win32con.WS_SYSMENU | win32con.WS_MINIMIZEBOX,
+        win32con.CW_USEDEFAULT, win32con.CW_USEDEFAULT, 480, 150,
+        0, 0, instance, None,
+    )
+    win32gui.DragAcceptFiles(handle, True)
+    win32gui.ShowWindow(handle, win32con.SW_SHOWNORMAL)
+    win32gui.UpdateWindow(handle)
+    win32gui.PumpMessages()
     return 0
 
 
